@@ -6,6 +6,7 @@ from datetime import datetime
 import io
 import json
 import re
+import time
 import urllib.parse
 
 # -----------------------------------------------------------------------------
@@ -26,7 +27,6 @@ if "appraisal_history" not in st.session_state:
 if "storage_synced" not in st.session_state:
     st.session_state.storage_synced = False
 
-# URL 쿼리 파라미터를 통한 브라우저 localStorage 초기 복원 (새로고침 방지)
 if not st.session_state.storage_synced:
     if "restore_data" in st.query_params:
         try:
@@ -64,14 +64,17 @@ def reset_all_inputs():
     st.session_state.seller_input = ""
     st.session_state.uploader_key += 1
 
-def optimize_image(uploaded_file, max_size=800):
-    """글자 판독력은 유지하면서 전송 속도를 극대화하기 위해 800px JPEG로 경량 압축합니다."""
+def optimize_image(uploaded_file, total_count=1):
+    """이미지 장수에 맞춰 해상도와 압축률을 동적으로 조절해 504 타임아웃을 방지합니다."""
+    max_size = 900 if total_count == 1 else 600
+    quality = 80 if total_count == 1 else 70
+    
     img = Image.open(uploaded_file)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
     img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=80, optimize=True)
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
     buf.seek(0)
     return Image.open(buf)
 
@@ -98,7 +101,7 @@ def extract_summary_json(raw_text):
     return clean_report, summary_data
 
 # -----------------------------------------------------------------------------
-# 1. 페이지 설정 및 커스텀 CSS (라이트 테마 + 태블릿/모바일 가로 밀림 방지)
+# 1. 페이지 설정 및 커스텀 CSS
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="AI 중고 시세 판독기", page_icon="🔍", layout="wide")
 
@@ -123,7 +126,6 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# 셀렉트박스 터치 시 가상 키보드 팝업 방지
 components.html("""
     <script>
     const doc = window.parent.document;
@@ -152,7 +154,7 @@ if not gemini_api_key:
 genai.configure(api_key=gemini_api_key)
 
 # -----------------------------------------------------------------------------
-# 3. 레이아웃 분할 (좌측: 입력부 / 우측: 판독 결과 & 영구 보관함)
+# 3. 레이아웃 분할
 # -----------------------------------------------------------------------------
 col1, col2 = st.columns([1, 1.25], gap="large")
 
@@ -178,7 +180,7 @@ with col1:
     )
     
     if uploaded_files:
-        st.caption(f"✅ 총 {len(uploaded_files)}장의 이미지가 선택되었습니다. (자동 초경량 압축 전송)")
+        st.caption(f"✅ 총 {len(uploaded_files)}장의 이미지가 선택되었습니다. (장수 맞춤 자동 압축 적용)")
         preview_cols = st.columns(min(len(uploaded_files), 4))
         for idx, file in enumerate(uploaded_files):
             with preview_cols[idx % 4]:
@@ -208,7 +210,7 @@ with col2:
             if not uploaded_files and not st.session_state.seller_input.strip():
                 st.warning("⚠️ 사진을 업로드하거나 텍스트를 입력해 주세요. (둘 중 하나는 필수입니다)")
             else:
-                with st.spinner("AI가 압축된 이미지와 텍스트를 초고속 분석 중입니다..."):
+                with st.spinner("AI가 매물 데이터를 분석 중입니다... (다중 이미지는 15~30초 정도 소요될 수 있습니다)"):
                     try:
                         model = genai.GenerativeModel('gemini-3.8-flash')
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
@@ -268,16 +270,26 @@ with col2:
                         
                         content_to_send = [final_prompt]
                         if uploaded_files:
+                            total_imgs = len(uploaded_files)
                             for file in uploaded_files:
-                                content_to_send.append(optimize_image(file))
+                                content_to_send.append(optimize_image(file, total_count=total_imgs))
                         
-                        response = model.generate_content(
-                            content_to_send,
-                            request_options={"timeout": 30}
-                        )
-                        raw_text = response.text
+                        # 504 타임아웃 방지를 위해 제한 시간을 90초로 확장하고 일시 지연 시 1회 재시도
+                        raw_text = ""
+                        for attempt in range(2):
+                            try:
+                                response = model.generate_content(
+                                    content_to_send,
+                                    request_options={"timeout": 90}
+                                )
+                                raw_text = response.text
+                                break
+                            except Exception as api_err:
+                                if attempt == 0 and ("504" in str(api_err) or "Deadline" in str(api_err)):
+                                    time.sleep(1)
+                                    continue
+                                raise api_err
                         
-                        # 응답이 완전히 수신된 경우에만 컨테이너 생성 (빈 상자 발생 차단)
                         if raw_text and raw_text.strip():
                             report_text, summary_data = extract_summary_json(raw_text)
                             
@@ -311,7 +323,6 @@ with col2:
         if not st.session_state.appraisal_history:
             st.info("아직 판독한 매물 기록이 없습니다. 매물을 감정하면 브라우저에 자동 영구 저장됩니다.")
         else:
-            # 0초 즉시 로컬 검색 및 필터 (API 호출 없음)
             search_col1, search_col2, search_col3 = st.columns([2, 1.3, 1])
             with search_col1:
                 search_kw = st.text_input("🔎 보관함 즉시 검색", placeholder="예: 5600X, 3070, 32GB...", label_visibility="collapsed")
@@ -334,7 +345,6 @@ with col2:
             if sort_opt == "가성비 점수순":
                 filtered_list = sorted(filtered_list, key=lambda x: x["summary"].get("score", 0), reverse=True)
 
-            # 0.01초 즉시 렌더링 종합 비교표
             if filtered_list:
                 st.markdown("#### 🏆 저장된 매물 0초 즉시 비교표")
                 table_rows = []
@@ -360,7 +370,6 @@ with col2:
             else:
                 st.warning("검색어와 일치하는 판독 기록이 없습니다.")
 
-        # 기기 간 이동을 위한 JSON 파일 백업 및 복원
         st.divider()
         bk_col1, bk_col2 = st.columns(2)
         with bk_col1:
