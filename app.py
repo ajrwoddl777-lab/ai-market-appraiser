@@ -1,13 +1,17 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import google.generativeai as genai
 from PIL import Image
 from datetime import datetime
 
 # -----------------------------------------------------------------------------
-# 0. 세션 상태 초기화 (텍스트 리셋, 구매 목적, 판독 기록 보관함)
+# 0. 세션 상태 초기화 (전체 리셋, 구매 목적, 판독 기록 보관함, 비교표)
 # -----------------------------------------------------------------------------
 if "seller_input" not in st.session_state:
     st.session_state.seller_input = ""
+
+if "uploader_key" not in st.session_state:
+    st.session_state.uploader_key = 0
 
 if "purpose_input" not in st.session_state:
     st.session_state.purpose_input = "제미나이 웹 앱 개발, 파이썬 자동화, 다중 엑셀/PDF 창 멀티태스킹 (고사양 3D 게임은 안 함)"
@@ -15,20 +19,54 @@ if "purpose_input" not in st.session_state:
 if "appraisal_history" not in st.session_state:
     st.session_state.appraisal_history = []
 
-def reset_text():
+if "comparison_table" not in st.session_state:
+    st.session_state.comparison_table = ""
+
+def reset_all_inputs():
     st.session_state.seller_input = ""
+    st.session_state.uploader_key += 1  # 업로더 키를 변경하여 첨부된 사진까지 동시 초기화
 
 # -----------------------------------------------------------------------------
-# 1. 페이지 설정 및 커스텀 CSS
+# 1. 페이지 설정 및 커스텀 CSS (라이트 테마 + 모바일/태블릿 가로 밀림 방지)
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="AI 중고 시세 판독기", page_icon="🔍", layout="wide")
 
 st.markdown("""
     <style>
-    .stApp { background-color: #F4F6F9; color: #111827; }
-    h1, h2, h3 { color: #1E3A8A; font-weight: 700; }
+    html, body, .stApp {
+        background-color: #F4F6F9;
+        color: #111827;
+        overflow-x: hidden !important;
+        max-width: 100% !important;
+        overscroll-behavior-x: none;
+    }
+    h1, h2, h3 {
+        color: #1E3A8A;
+        font-weight: 700;
+    }
+    /* 입력창과 글자 대비 및 가독성 강화 */
+    .stTextInput input, .stTextArea textarea {
+        background-color: #FFFFFF !important;
+        color: #111827 !important;
+        font-size: 16px !important;
+    }
     </style>
 """, unsafe_allow_html=True)
+
+# 태블릿/모바일 환경에서 셀렉트박스 터치 시 불필요한 가상 키보드 팝업 방지
+components.html("""
+    <script>
+    const doc = window.parent.document;
+    const disableSelectKeyboard = () => {
+        doc.querySelectorAll('div[data-baseweb="select"] input').forEach(el => {
+            el.setAttribute('readonly', 'readonly');
+            el.setAttribute('inputmode', 'none');
+        });
+    };
+    disableSelectKeyboard();
+    new MutationObserver(disableSelectKeyboard).observe(doc.body, { childList: true, subtree: true });
+    </script>
+""", height=0, width=0)
 
 # -----------------------------------------------------------------------------
 # 2. API 설정
@@ -62,11 +100,12 @@ with col1:
         help="해당 용도에 스펙과 성능이 충분한지도 함께 판독합니다."
     )
     
-    # 여러 장의 스크린샷을 동시에 올릴 수 있도록 accept_multiple_files=True 적용
+    # 다중 이미지 업로드 + 전체 리셋 연동 키 적용
     uploaded_files = st.file_uploader(
         "📸 매물 스크린샷 (여러 장 동시 업로드 가능)",
         type=["jpg", "jpeg", "png"],
-        accept_multiple_files=True
+        accept_multiple_files=True,
+        key=f"uploader_{st.session_state.uploader_key}"
     )
     
     if uploaded_files:
@@ -78,16 +117,16 @@ with col1:
     
     st.text_area(
         "📝 판매글 텍스트 (선택 - 글만 복사해 넣어도 됨)",
-        height=180,
+        height=170,
         key="seller_input",
         placeholder="예: 5600x 3070 32gb 본체 82만원에 팝니다."
     )
     
-    btn_col1, btn_col2 = st.columns([3, 1])
+    btn_col1, btn_col2 = st.columns([2.5, 1.2])
     with btn_col1:
         analyze_btn = st.button("🚀 AI 시세 판독 시작", type="primary", use_container_width=True)
     with btn_col2:
-        st.button("🗑️ 리셋", on_click=reset_text, use_container_width=True)
+        st.button("🗑️ 전체 리셋", on_click=reset_all_inputs, use_container_width=True)
 
 with col2:
     tab_result, tab_history = st.tabs([
@@ -116,7 +155,8 @@ with col2:
                         2. 제품의 정확한 모델명과 상세 스펙을 추출하고, 출시 당시 신품가(또는 현재 최저가)를 추정할 것.
                         3. 연식, 외관 상태, 사용감, 중고 감가상각률을 적용하여 'AI 산정 적정 중고가'를 냉정하게 도출할 것.
                         4. 사용자의 구매 목적 [{purpose_text}]에 이 매물이 적합한지 명확히 평가할 것.
-                        5. 판매가가 적정가보다 높거나 협상이 필요한 경우, 상대방을 불쾌하게 하지 않으면서 합리적인 가격 조율을 제안하는 '당근 채팅 네고 멘트'를 함께 작성할 것.
+                        5. 판매가가 적정가보다 높거나 협상이 필요한 경우, 상대방을 불쾌하게 하지 않으면서 합리적인 가격 조율을 제안하는 '당근 채팅 네고 멘트'를 작성할 것.
+                        6. 직거래 또는 택배 수령 시 구매자가 반드시 확인해야 할 핵심 '현장 점검 체크리스트' 3~4가지를 구체적으로 제시할 것.
                         """
                         
                         if category == "PC / 조립컴퓨터 / 노트북":
@@ -124,6 +164,7 @@ with col2:
                             [PC 카테고리 특수 규칙]
                             - 현재 메모리(RAM) 가격이 폭등하여 DDR4 16GB 신품 1장이 약 65,000원임을 중고가 산정에 반드시 반영할 것.
                             - 메모리(RAM) 용량(멀티태스킹/개발 환경에서는 32GB 권장 여부), CPU 코어/세대, SSD 품질 및 디램 유무, 파워 안정성 관점에서 꼼꼼히 평가할 것.
+                            - 현장 체크리스트에는 작업 관리자/장치 관리자에서 CPU·RAM·GPU 스펙 일치 확인, 부팅 및 포트 출력 확인 등 실전 항목을 포함할 것.
                             """
                             
                         format_prompt = """
@@ -141,13 +182,17 @@ with col2:
                         
                         ### 💬 당근 채팅 네고 멘트 추천
                         > (판매자에게 바로 복사해서 보낼 수 있는 정중하고 현실적인 가격 조율 문구)
+                        
+                        ### ✅ 직거래·수령 시 필수 현장 체크리스트
+                        - (점검 항목 1)
+                        - (점검 항목 2)
+                        - (점검 항목 3)
                         """
                         
                         final_prompt = base_prompt + format_prompt
                         if st.session_state.seller_input:
                             final_prompt += f"\n\n[사용자가 복사해 넣은 텍스트]\n{st.session_state.seller_input}"
                         
-                        # 다중 이미지를 모두 리스트에 담아 전달
                         content_to_send = [final_prompt]
                         if uploaded_files:
                             for file in uploaded_files:
@@ -174,6 +219,8 @@ with col2:
                             "title": first_line,
                             "report": report_text
                         })
+                        # 새 매물이 추가되면 이전 비교표는 초기화하여 최신 상태 유지 유도
+                        st.session_state.comparison_table = ""
                         
                     except Exception as e:
                         st.error(f"오류가 발생했습니다: {str(e)}")
@@ -184,15 +231,60 @@ with col2:
         if not st.session_state.appraisal_history:
             st.info("아직 판독한 매물 기록이 없습니다. 매물을 감정하면 이곳에 자동으로 쌓여 서로 비교할 수 있습니다.")
         else:
-            top_col1, top_col2 = st.columns([3, 1])
+            top_col1, top_col2 = st.columns([2.5, 1.2])
             with top_col1:
-                st.caption("최근 판독한 순서대로 정렬되어 있습니다. 여러 매물을 펼쳐 놓고 비교해 보세요.")
+                compare_btn = st.button(
+                    "📊 저장된 매물 한눈에 비교표 만들기",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=(len(st.session_state.appraisal_history) < 2)
+                )
             with top_col2:
                 if st.button("🧹 전체 기록 삭제", use_container_width=True):
                     st.session_state.appraisal_history = []
+                    st.session_state.comparison_table = ""
                     st.rerun()
+
+            if len(st.session_state.appraisal_history) < 2:
+                st.caption("💡 매물을 2개 이상 판독하면 AI 종합 비교표 버튼이 활성화됩니다.")
+
+            if compare_btn and len(st.session_state.appraisal_history) >= 2:
+                with st.spinner("저장된 모든 매물의 스펙과 가성비를 비교 분석 중입니다..."):
+                    try:
+                        model = genai.GenerativeModel('gemini-3.8-flash')
+                        history_text = ""
+                        for i, item in enumerate(st.session_state.appraisal_history, 1):
+                            history_text += f"\n--- [후보 {i}: {item['title']} ({item['time']})] ---\n{item['report']}\n"
+                        
+                        compare_prompt = f"""
+                        다음은 사용자가 판독한 여러 중고 매물의 감정 보고서 목록이야.
+                        사용자의 구매 목적: [{st.session_state.purpose_input}]
+                        
+                        아래 데이터를 바탕으로 모든 후보 매물을 한눈에 비교할 수 있는 마크다운 표와 최종 추천 순위를 작성해줘.
+                        
+                        [작성 양식]
+                        ### 🏆 매물 종합 비교표
+                        | 순위 | 매물명/핵심스펙 | 판매자 제시가 | AI 적정 중고가 | 목적 적합성 | 한줄 평가 |
+                        |---|---|---|---|---|---|
+                        (각 후보를 가성비와 목적 적합성 순으로 정렬해 채울 것)
+                        
+                        ### 🎯 최종 구매 추천 1순위 및 이유
+                        (어떤 매물을 얼마에 네고해서 사는 것이 가장 유리한지 3줄 이내로 핵심만 정리)
+                        
+                        [판독 보고서 목록]
+                        {history_text}
+                        """
+                        comp_res = model.generate_content(compare_prompt)
+                        st.session_state.comparison_table = comp_res.text
+                    except Exception as e:
+                        st.error(f"비교표 생성 중 오류가 발생했습니다: {str(e)}")
+
+            if st.session_state.comparison_table:
+                with st.container(border=True):
+                    st.markdown(st.session_state.comparison_table)
             
+            st.markdown("#### 📋 개별 판독 상세 내역")
             for idx, item in enumerate(st.session_state.appraisal_history):
                 label = f"[{item['time']}] {item['category']} — {item['title']}"
-                with st.expander(label, expanded=(idx == 0)):
+                with st.expander(label, expanded=(idx == 0 and not st.session_state.comparison_table)):
                     st.markdown(item["report"])
