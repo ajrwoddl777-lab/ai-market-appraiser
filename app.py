@@ -27,6 +27,9 @@ if "appraisal_history" not in st.session_state:
 if "storage_synced" not in st.session_state:
     st.session_state.storage_synced = False
 
+if "active_key_idx" not in st.session_state:
+    st.session_state.active_key_idx = 0
+
 if not st.session_state.storage_synced:
     if "restore_data" in st.query_params:
         try:
@@ -63,6 +66,20 @@ def sync_to_local_storage():
 def reset_all_inputs():
     st.session_state.seller_input = ""
     st.session_state.uploader_key += 1
+
+def get_api_key_list():
+    """Secrets에서 다중 키(GEMINI_API_KEYS) 또는 단일 키(GEMINI_API_KEY)를 불러옵니다."""
+    keys = []
+    multi_raw = st.secrets.get("GEMINI_API_KEYS", "")
+    if multi_raw:
+        if isinstance(multi_raw, list):
+            keys.extend([k.strip() for k in multi_raw if k.strip()])
+        else:
+            keys.extend([k.strip() for k in str(multi_raw).split(",") if k.strip()])
+    single_raw = st.secrets.get("GEMINI_API_KEY", "")
+    if single_raw and single_raw.strip() not in keys:
+        keys.append(single_raw.strip())
+    return keys
 
 def optimize_image(uploaded_file, total_count=1):
     """이미지 장수에 맞춰 해상도와 압축률을 동적으로 조절해 504 타임아웃을 방지합니다."""
@@ -137,17 +154,15 @@ components.html("""
 """, height=0, width=0)
 
 # -----------------------------------------------------------------------------
-# 2. API 설정
+# 2. API 설정 및 다중 키 로드
 # -----------------------------------------------------------------------------
-st.title("🔍 AI 종합 중고매물 감정평가사")
-st.markdown("**여러 매물 스크린샷을 한 번에 올리면 각 매물별로 모두 개별 판독하여 보관함에 저장합니다.**")
-
-gemini_api_key = st.secrets.get("GEMINI_API_KEY", "")
-if not gemini_api_key:
-    st.error("⚠️ Streamlit Secrets에 'GEMINI_API_KEY'가 설정되지 않았습니다.")
+api_keys = get_api_key_list()
+if not api_keys:
+    st.error("⚠️ Streamlit Secrets에 'GEMINI_API_KEYS' 또는 'GEMINI_API_KEY'가 설정되지 않았습니다.")
     st.stop()
 
-genai.configure(api_key=gemini_api_key)
+st.title("🔍 AI 종합 중고매물 감정평가사")
+st.markdown(f"**여러 매물 스크린샷을 올리면 각각 모두 판독합니다. (연결된 무료 API 키: {len(api_keys)}개 자동 순환 대기 중)**")
 
 # -----------------------------------------------------------------------------
 # 3. 레이아웃 분할
@@ -208,7 +223,6 @@ with col2:
             else:
                 with st.spinner("AI가 업로드된 모든 매물을 각각 분석 중입니다... (다중 매물은 15~30초 소요)"):
                     try:
-                        model = genai.GenerativeModel('gemini-3.8-flash')
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
                         
                         base_prompt = f"""
@@ -272,20 +286,38 @@ with col2:
                             for file in uploaded_files:
                                 content_to_send.append(optimize_image(file, total_count=total_imgs))
                         
+                        # 다중 무료 키 자동 순환 호출 (429 한도 초과 시 다음 키로 즉시 전환)
                         raw_text = ""
-                        for attempt in range(2):
+                        last_err = None
+                        total_keys = len(api_keys)
+                        start_idx = st.session_state.active_key_idx % total_keys
+
+                        for offset in range(total_keys):
+                            current_idx = (start_idx + offset) % total_keys
+                            genai.configure(api_key=api_keys[current_idx])
+                            model = genai.GenerativeModel('gemini-3.8-flash')
                             try:
                                 response = model.generate_content(
                                     content_to_send,
                                     request_options={"timeout": 90}
                                 )
                                 raw_text = response.text
+                                st.session_state.active_key_idx = current_idx
                                 break
                             except Exception as api_err:
-                                if attempt == 0 and ("504" in str(api_err) or "Deadline" in str(api_err)):
+                                last_err = api_err
+                                err_str = str(api_err)
+                                if "429" in err_str or "Quota" in err_str or "quota" in err_str:
+                                    # 현재 키 한도 초과 시 다음 키로 즉시 넘김
+                                    continue
+                                elif "504" in err_str or "Deadline" in err_str:
                                     time.sleep(1)
                                     continue
-                                raise api_err
+                                else:
+                                    raise api_err
+                        
+                        if not raw_text and last_err:
+                            raise Exception(f"등록된 {total_keys}개의 API 키가 모두 일일 한도를 초과했거나 일시적 오류가 발생했습니다. ({str(last_err)})")
                         
                         if raw_text and raw_text.strip():
                             report_text, summary_list = extract_summary_list(raw_text)
@@ -295,7 +327,6 @@ with col2:
                             
                             now_str = datetime.now().strftime("%m/%d %H:%M")
                             if summary_list:
-                                # 여러 매물이 판독된 경우 각각의 매물을 개별 항목으로 보관함에 저장
                                 split_sections = re.split(r'\n---+\n', report_text.strip())
                                 for idx, s_item in enumerate(reversed(summary_list)):
                                     orig_idx = len(summary_list) - 1 - idx
