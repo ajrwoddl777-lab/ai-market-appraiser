@@ -103,7 +103,7 @@ with col2:
                     image = Image.open(uploaded_file)
                     
                     # Gemini 1.5 Flash 모델 로드 (비전+텍스트 혼합 처리에 최적화)
-                    model = genai.GenerativeModel('gemini-1.5-flash')
+                 model = genai.GenerativeModel('gemini-3.8-flash')
                     
                     # 카테고리별 맞춤형 프롬프트 생성
                     base_prompt = f"""
