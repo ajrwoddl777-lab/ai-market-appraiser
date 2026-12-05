@@ -70,7 +70,7 @@ col1, col2 = st.columns([1, 1.2], gap="large")
 with col1:
     st.markdown("### 📥 매물 정보 입력")
     
-    # 가상 키보드 팝업을 방지하기 위해 텍스트 입력 대신 Selectbox/Radio 사용
+    # 가상 키보드 팝업을 방지하기 위해 텍스트 입력 대신 Selectbox 사용
     category = st.selectbox(
         "카테고리 선택",
         ["PC / 조립컴퓨터 / 노트북", "스마트폰 / 태블릿", "일반 가전", "가구 / 인테리어", "기타"],
@@ -102,8 +102,8 @@ with col2:
                     # 이미지 객체 변환
                     image = Image.open(uploaded_file)
                     
-                    # Gemini 1.5 Flash 모델 로드 (비전+텍스트 혼합 처리에 최적화)
-                 model = genai.GenerativeModel('gemini-3.8-flash')
+                    # 모델 버전을 3.8로 변경 적용 완료
+                    model = genai.GenerativeModel('gemini-3.8-flash')
                     
                     # 카테고리별 맞춤형 프롬프트 생성
                     base_prompt = f"""
