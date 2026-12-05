@@ -93,9 +93,9 @@ def get_api_key_list():
     return keys
 
 def optimize_image(uploaded_file, total_count=1):
-    """이미지 장수에 맞춰 해상도와 압축률을 동적으로 조절해 504 타임아웃을 방지합니다."""
-    max_size = 900 if total_count == 1 else 650
-    quality = 80 if total_count == 1 else 75
+    """이미지 장수에 맞춰 해상도와 압축률을 조절해 분석 속도를 높이고 타임아웃을 방지합니다."""
+    max_size = 800 if total_count == 1 else 550
+    quality = 80 if total_count == 1 else 72
     
     img = Image.open(uploaded_file)
     if img.mode in ("RGBA", "P"):
@@ -232,7 +232,7 @@ with col2:
             if not uploaded_files and not st.session_state.seller_input.strip():
                 st.warning("⚠️ 사진을 업로드하거나 텍스트를 입력해 주세요. (둘 중 하나는 필수입니다)")
             else:
-                with st.spinner("AI가 업로드된 모든 매물을 각각 분석 중입니다... (다중 매물은 15~30초 소요)"):
+                with st.spinner("AI가 업로드된 모든 매물을 빠르게 분석 중입니다..."):
                     try:
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
                         
@@ -297,7 +297,7 @@ with col2:
                             for file in uploaded_files:
                                 content_to_send.append(optimize_image(file, total_count=total_imgs))
                         
-                        # 최신 google-genai SDK 기반 다중 무료 키 자동 순환
+                        # 최신 google-genai SDK 기반 다중 무료 키 자동 순환 + 고속 응답(thinking_budget=0)
                         raw_text = ""
                         last_err = None
                         total_keys = len(api_keys)
@@ -309,7 +309,10 @@ with col2:
                             try:
                                 response = client.models.generate_content(
                                     model='gemini-3.8-flash',
-                                    contents=content_to_send
+                                    contents=content_to_send,
+                                    config=types.GenerateContentConfig(
+                                        thinking_config=types.ThinkingConfig(thinking_budget=0)
+                                    )
                                 )
                                 raw_text = response.text
                                 st.session_state.active_key_idx = current_idx
