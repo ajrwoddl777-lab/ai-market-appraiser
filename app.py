@@ -4,24 +4,24 @@ from PIL import Image
 import os
 
 # -----------------------------------------------------------------------------
+# 0. 세션 상태 초기화 (텍스트 리셋 기능용)
+# -----------------------------------------------------------------------------
+if "seller_input" not in st.session_state:
+    st.session_state.seller_input = ""
+
+def reset_text():
+    st.session_state.seller_input = ""
+
+# -----------------------------------------------------------------------------
 # 1. 페이지 설정 및 커스텀 CSS
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="AI 중고 시세 판독기", page_icon="🔍", layout="wide")
 
 st.markdown("""
     <style>
+    /* 전체 배경 및 폰트 색상만 유지하고, 충돌을 일으키던 버튼/박스 CSS는 제거 */
     .stApp { background-color: #F4F6F9; color: #111827; }
-    .report-card {
-        background-color: #FFFFFF; padding: 25px; border-radius: 12px;
-        box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1); border-left: 5px solid #1E3A8A;
-        margin-bottom: 20px;
-    }
     h1, h2, h3 { color: #1E3A8A; font-weight: 700; }
-    .stButton>button {
-        width: 100%; border-radius: 8px; height: 50px;
-        font-size: 18px; font-weight: bold; background-color: #1E3A8A; color: white;
-    }
-    .stButton>button:hover { background-color: #152C69; }
     </style>
 """, unsafe_allow_html=True)
 
@@ -51,22 +51,32 @@ with col1:
         ["PC / 조립컴퓨터 / 노트북", "스마트폰 / 태블릿", "일반 가전", "가구 / 인테리어", "기타"]
     )
     
-    # 이제 사진과 텍스트 모두 '선택 사항'처럼 보이지만 둘 중 하나는 필수로 제어함
     uploaded_file = st.file_uploader("📸 매물 스크린샷 (선택 - 스샷이 있으면 글자 안 써도 됨)", type=["jpg", "jpeg", "png"])
     
-    seller_text = st.text_area("📝 판매글 텍스트 (선택 - 글만 복사해 넣어도 됨)", height=200, 
-                               placeholder="예: 5600x 3070 32gb 본체 82만원에 팝니다.")
+    # 텍스트 입력창 (session_state의 "seller_input" 키와 연동)
+    st.text_area("📝 판매글 텍스트 (선택 - 글만 복사해 넣어도 됨)", 
+                 height=200, 
+                 key="seller_input",
+                 placeholder="예: 5600x 3070 32gb 본체 82만원에 팝니다.")
     
-    analyze_btn = st.button("🚀 AI 시세 판독 시작")
+    # 버튼을 가로로 나란히 배치
+    btn_col1, btn_col2 = st.columns([3, 1])
+    with btn_col1:
+        # 주요 동작이므로 파란색(primary) 적용
+        analyze_btn = st.button("🚀 AI 시세 판독 시작", type="primary", use_container_width=True)
+    with btn_col2:
+        # 리셋 버튼
+        st.button("🗑️ 리셋", on_click=reset_text, use_container_width=True)
 
 # -----------------------------------------------------------------------------
-# 4. AI 판독 로직 (자동 가격 추출 포함)
+# 4. AI 판독 로직
 # -----------------------------------------------------------------------------
 with col2:
     st.markdown("### 📊 AI 판독 결과 보고서")
     
     if analyze_btn:
-        if uploaded_file is None and not seller_text.strip():
+        # 둘 다 비어있을 경우 경고
+        if uploaded_file is None and not st.session_state.seller_input.strip():
             st.warning("⚠️ 사진을 업로드하거나 텍스트를 입력해 주세요. (둘 중 하나는 필수입니다)")
         else:
             with st.spinner("AI가 매물 가격과 스펙을 자동 추출하여 시세를 분석 중입니다..."):
@@ -106,8 +116,8 @@ with col2:
                     """
                     
                     final_prompt = base_prompt + format_prompt
-                    if seller_text:
-                        final_prompt += f"\n\n[사용자가 복사해 넣은 텍스트]\n{seller_text}"
+                    if st.session_state.seller_input:
+                        final_prompt += f"\n\n[사용자가 복사해 넣은 텍스트]\n{st.session_state.seller_input}"
                     
                     # 파일 유무에 따라 API 호출 방식 변경 (이미지+텍스트 or 텍스트 단독)
                     content_to_send = [final_prompt]
@@ -117,9 +127,9 @@ with col2:
                         
                     response = model.generate_content(content_to_send)
                     
-                    st.markdown('<div class="report-card">', unsafe_allow_html=True)
-                    st.markdown(response.text)
-                    st.markdown('</div>', unsafe_allow_html=True)
+                    # 텅 빈 상자 렌더링 오류 해결 (스트림릿 네이티브 박스 사용)
+                    with st.container(border=True):
+                        st.markdown(response.text)
                     
                 except Exception as e:
                     st.error(f"오류가 발생했습니다: {str(e)}")
