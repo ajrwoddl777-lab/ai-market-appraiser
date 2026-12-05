@@ -66,8 +66,8 @@ def reset_all_inputs():
 
 def optimize_image(uploaded_file, total_count=1):
     """이미지 장수에 맞춰 해상도와 압축률을 동적으로 조절해 504 타임아웃을 방지합니다."""
-    max_size = 900 if total_count == 1 else 600
-    quality = 80 if total_count == 1 else 70
+    max_size = 900 if total_count == 1 else 650
+    quality = 80 if total_count == 1 else 75
     
     img = Image.open(uploaded_file)
     if img.mode in ("RGBA", "P"):
@@ -78,27 +78,23 @@ def optimize_image(uploaded_file, total_count=1):
     buf.seek(0)
     return Image.open(buf)
 
-def extract_summary_json(raw_text):
-    """AI 응답 끝의 JSON 블록을 분리해 보관함 즉시 비교표 데이터로 변환합니다."""
-    pattern = r"```json\s*(\{.*?\})\s*```"
+def extract_summary_list(raw_text):
+    """AI 응답 끝의 JSON 리스트 블록을 분리해 각 매물별 보관함 비교표 데이터로 변환합니다."""
+    pattern = r"```json\s*(\[.*?\]|\{.*?\})\s*```"
     match = re.search(pattern, raw_text, re.DOTALL)
-    summary_data = {
-        "item_name": "스펙 요약 미상",
-        "seller_price": "-",
-        "fair_price": "-",
-        "fit": "-",
-        "score": 0,
-        "one_line": "-"
-    }
+    summary_list = []
     clean_report = raw_text
     if match:
         clean_report = re.sub(pattern, "", raw_text, flags=re.DOTALL).strip()
         try:
             parsed = json.loads(match.group(1))
-            summary_data.update(parsed)
+            if isinstance(parsed, list):
+                summary_list = parsed
+            elif isinstance(parsed, dict):
+                summary_list = [parsed]
         except Exception:
             pass
-    return clean_report, summary_data
+    return clean_report, summary_list
 
 # -----------------------------------------------------------------------------
 # 1. 페이지 설정 및 커스텀 CSS
@@ -144,7 +140,7 @@ components.html("""
 # 2. API 설정
 # -----------------------------------------------------------------------------
 st.title("🔍 AI 종합 중고매물 감정평가사")
-st.markdown("**사진 여러 장 업로드 또는 본문 텍스트 복사붙여넣기 중 편한 방법을 사용하세요.**")
+st.markdown("**여러 매물 스크린샷을 한 번에 올리면 각 매물별로 모두 개별 판독하여 보관함에 저장합니다.**")
 
 gemini_api_key = st.secrets.get("GEMINI_API_KEY", "")
 if not gemini_api_key:
@@ -173,14 +169,14 @@ with col1:
     )
     
     uploaded_files = st.file_uploader(
-        "📸 매물 스크린샷 (여러 장 동시 업로드 가능)",
+        "📸 매물 스크린샷 (여러 매물 동시 업로드 가능)",
         type=["jpg", "jpeg", "png"],
         accept_multiple_files=True,
         key=f"uploader_{st.session_state.uploader_key}"
     )
     
     if uploaded_files:
-        st.caption(f"✅ 총 {len(uploaded_files)}장의 이미지가 선택되었습니다. (장수 맞춤 자동 압축 적용)")
+        st.caption(f"✅ 총 {len(uploaded_files)}장의 이미지가 선택되었습니다. (서로 다른 매물이면 각각 전부 판독)")
         preview_cols = st.columns(min(len(uploaded_files), 4))
         for idx, file in enumerate(uploaded_files):
             with preview_cols[idx % 4]:
@@ -210,19 +206,19 @@ with col2:
             if not uploaded_files and not st.session_state.seller_input.strip():
                 st.warning("⚠️ 사진을 업로드하거나 텍스트를 입력해 주세요. (둘 중 하나는 필수입니다)")
             else:
-                with st.spinner("AI가 매물 데이터를 분석 중입니다... (다중 이미지는 15~30초 정도 소요될 수 있습니다)"):
+                with st.spinner("AI가 업로드된 모든 매물을 각각 분석 중입니다... (다중 매물은 15~30초 소요)"):
                     try:
                         model = genai.GenerativeModel('gemini-3.8-flash')
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
                         
                         base_prompt = f"""
-                        너는 냉정하고 빠른 중고 물품 감정평가사야. 제공된 모든 이미지와 텍스트를 종합 분석해 핵심만 간결하게 보고서를 작성해줘.
-                        구매 목적: [{purpose_text}]
+                        너는 냉정하고 정확한 중고 물품 감정평가사야.
+                        사용자의 구매 목적: [{purpose_text}]
                         
-                        [분석 규칙]
-                        1. 이미지 속 스펙 표·글자와 본문 텍스트에서 '판매자 제시가', '모델명', '상세 스펙', '외관 상태'를 추출할 것.
-                        2. 출시 당시 신품가 및 중고 감가상각을 반영한 'AI 산정 적정 중고가'를 도출할 것.
-                        3. 구매 목적 [{purpose_text}] 적합성을 명확히 판정하고, 네고 멘트와 현장 점검 체크리스트를 작성할 것.
+                        [매우 중요한 다중 이미지 판독 규칙]
+                        - 사용자가 여러 장의 이미지를 올렸을 때, 판매자 닉네임·가격·제품이 서로 다른 '별개의 매물들'이라면 절대 1개만 분석하고 나머지를 생략하지 마!
+                        - 반드시 올라온 **모든 매물(1번 매물, 2번 매물, 3번 매물...)** 각각에 대해 아래 양식대로 개별 감정 보고서를 전부 작성해 줘.
+                        - 반대로 여러 장이 '동일한 1개 매물의 상세 사진들'일 경우에만 1개의 통합 보고서로 작성해 줘.
                         """
                         
                         if category == "PC / 조립컴퓨터 / 노트북":
@@ -233,8 +229,8 @@ with col2:
                             """
                             
                         format_prompt = """
-                        [출력 양식 (핵심 위주 간결하게)]
-                        ### 🏷️ 제품 식별 및 스펙 요약
+                        [출력 양식 (서로 다른 매물이 여러 개면 매물마다 구분선 --- 을 넣고 아래 양식을 반복 출력할 것)]
+                        ### 🏷️ [매물 번호/판매자명] 제품 식별 및 스펙 요약
                         - (모델명 / 핵심 스펙 / 상태 특이사항 / 추정 신품가)
                         
                         ### 💰 시세 평가
@@ -251,16 +247,18 @@ with col2:
                         ### ✅ 직거래 필수 체크리스트
                         - (핵심 점검 항목 3가지)
                         
-                        [필수 추가 데이터 - 보고서 맨 마지막에 아래 JSON 블록을 반드시 포함할 것]
+                        [필수 추가 데이터 - 보고서 맨 마지막에 판독한 모든 매물 수만큼 JSON 배열로 반드시 포함할 것]
                         ```json
-                        {
-                          "item_name": "핵심 모델/스펙 15자 이내 요약",
-                          "seller_price": "82만원",
-                          "fair_price": "65~70만원",
-                          "fit": "적합 또는 부적합",
-                          "score": 85,
-                          "one_line": "한줄 핵심 평가 20자 이내"
-                        }
+                        [
+                          {
+                            "item_name": "판매자명/핵심스펙 18자 이내",
+                            "seller_price": "90만원",
+                            "fair_price": "63~68만원",
+                            "fit": "적합 또는 부적합",
+                            "score": 65,
+                            "one_line": "한줄 핵심 평가 20자 이내"
+                          }
+                        ]
                         ```
                         """
                         
@@ -274,7 +272,6 @@ with col2:
                             for file in uploaded_files:
                                 content_to_send.append(optimize_image(file, total_count=total_imgs))
                         
-                        # 504 타임아웃 방지를 위해 제한 시간을 90초로 확장하고 일시 지연 시 1회 재시도
                         raw_text = ""
                         for attempt in range(2):
                             try:
@@ -291,25 +288,41 @@ with col2:
                                 raise api_err
                         
                         if raw_text and raw_text.strip():
-                            report_text, summary_data = extract_summary_json(raw_text)
+                            report_text, summary_list = extract_summary_list(raw_text)
                             
                             with st.container(border=True):
                                 st.markdown(report_text)
                             
-                            if st.session_state.seller_input.strip():
-                                first_line = st.session_state.seller_input.strip().splitlines()[0][:35]
-                            elif uploaded_files:
-                                first_line = f"{uploaded_files[0].name} 외 {len(uploaded_files)-1}장" if len(uploaded_files) > 1 else uploaded_files[0].name
+                            now_str = datetime.now().strftime("%m/%d %H:%M")
+                            if summary_list:
+                                # 여러 매물이 판독된 경우 각각의 매물을 개별 항목으로 보관함에 저장
+                                split_sections = re.split(r'\n---+\n', report_text.strip())
+                                for idx, s_item in enumerate(reversed(summary_list)):
+                                    orig_idx = len(summary_list) - 1 - idx
+                                    sec_report = split_sections[orig_idx] if len(split_sections) == len(summary_list) else report_text
+                                    st.session_state.appraisal_history.insert(0, {
+                                        "time": now_str,
+                                        "category": category,
+                                        "title": s_item.get("item_name", f"매물 {orig_idx+1}"),
+                                        "report": sec_report,
+                                        "summary": s_item
+                                    })
                             else:
-                                first_line = "매물"
-
-                            st.session_state.appraisal_history.insert(0, {
-                                "time": datetime.now().strftime("%m/%d %H:%M"),
-                                "category": category,
-                                "title": first_line,
-                                "report": report_text,
-                                "summary": summary_data
-                            })
+                                fallback_title = st.session_state.seller_input.strip().splitlines()[0][:35] if st.session_state.seller_input.strip() else (uploaded_files[0].name if uploaded_files else "매물")
+                                st.session_state.appraisal_history.insert(0, {
+                                    "time": now_str,
+                                    "category": category,
+                                    "title": fallback_title,
+                                    "report": report_text,
+                                    "summary": {
+                                        "item_name": fallback_title,
+                                        "seller_price": "-",
+                                        "fair_price": "-",
+                                        "fit": "-",
+                                        "score": 0,
+                                        "one_line": "상세 보고서 참조"
+                                    }
+                                })
                             sync_to_local_storage()
                         else:
                             st.warning("⚠️ AI 응답이 비어 있습니다. 다시 한 번 판독 시작을 눌러주세요.")
