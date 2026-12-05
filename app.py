@@ -67,18 +67,28 @@ def reset_all_inputs():
     st.session_state.seller_input = ""
     st.session_state.uploader_key += 1
 
+def clean_key(raw_k):
+    """키 앞뒤의 공백, 따옴표, 줄바꿈 문자를 깨끗하게 제거합니다."""
+    return str(raw_k).strip().strip('"').strip("'").replace("\n", "").replace("\r", "").strip()
+
 def get_api_key_list():
-    """Secrets에서 다중 키(GEMINI_API_KEYS) 또는 단일 키(GEMINI_API_KEY)를 불러옵니다."""
+    """Secrets에서 다중 키(GEMINI_API_KEYS) 또는 단일 키(GEMINI_API_KEY)를 정제해 불러옵니다."""
     keys = []
     multi_raw = st.secrets.get("GEMINI_API_KEYS", "")
     if multi_raw:
         if isinstance(multi_raw, list):
-            keys.extend([k.strip() for k in multi_raw if k.strip()])
+            for k in multi_raw:
+                ck = clean_key(k)
+                if ck and ck not in keys:
+                    keys.append(ck)
         else:
-            keys.extend([k.strip() for k in str(multi_raw).split(",") if k.strip()])
-    single_raw = st.secrets.get("GEMINI_API_KEY", "")
-    if single_raw and single_raw.strip() not in keys:
-        keys.append(single_raw.strip())
+            for k in re.split(r'[,\n]+', str(multi_raw)):
+                ck = clean_key(k)
+                if ck and ck not in keys:
+                    keys.append(ck)
+    single_raw = clean_key(st.secrets.get("GEMINI_API_KEY", ""))
+    if single_raw and single_raw not in keys:
+        keys.append(single_raw)
     return keys
 
 def optimize_image(uploaded_file, total_count=1):
@@ -286,7 +296,7 @@ with col2:
                             for file in uploaded_files:
                                 content_to_send.append(optimize_image(file, total_count=total_imgs))
                         
-                        # 다중 무료 키 자동 순환 호출 (429 한도 초과 시 다음 키로 즉시 전환)
+                        # 다중 무료 키 자동 순환 (한도 초과 429 및 불량 키 400 모두 다음 키로 자동 전환)
                         raw_text = ""
                         last_err = None
                         total_keys = len(api_keys)
@@ -307,8 +317,8 @@ with col2:
                             except Exception as api_err:
                                 last_err = api_err
                                 err_str = str(api_err)
-                                if "429" in err_str or "Quota" in err_str or "quota" in err_str:
-                                    # 현재 키 한도 초과 시 다음 키로 즉시 넘김
+                                if any(code in err_str for code in ["429", "Quota", "quota", "400", "API_KEY_INVALID"]):
+                                    # 한도 초과 또는 오타가 난 키는 건너뛰고 다음 키로 즉시 시도
                                     continue
                                 elif "504" in err_str or "Deadline" in err_str:
                                     time.sleep(1)
@@ -317,7 +327,7 @@ with col2:
                                     raise api_err
                         
                         if not raw_text and last_err:
-                            raise Exception(f"등록된 {total_keys}개의 API 키가 모두 일일 한도를 초과했거나 일시적 오류가 발생했습니다. ({str(last_err)})")
+                            raise Exception(f"등록된 {total_keys}개의 API 키를 모두 시도했으나 실패했습니다. Secrets의 키 문자열을 확인해 주세요. ({str(last_err)})")
                         
                         if raw_text and raw_text.strip():
                             report_text, summary_list = extract_summary_list(raw_text)
