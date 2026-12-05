@@ -1,6 +1,7 @@
 import streamlit as st
 import streamlit.components.v1 as components
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 from PIL import Image
 from datetime import datetime
 import io
@@ -296,7 +297,7 @@ with col2:
                             for file in uploaded_files:
                                 content_to_send.append(optimize_image(file, total_count=total_imgs))
                         
-                        # 다중 무료 키 자동 순환 (한도 초과 429 및 불량 키 400 모두 다음 키로 자동 전환)
+                        # 최신 google-genai SDK 기반 다중 무료 키 자동 순환
                         raw_text = ""
                         last_err = None
                         total_keys = len(api_keys)
@@ -304,12 +305,11 @@ with col2:
 
                         for offset in range(total_keys):
                             current_idx = (start_idx + offset) % total_keys
-                            genai.configure(api_key=api_keys[current_idx])
-                            model = genai.GenerativeModel('gemini-3.8-flash')
+                            client = genai.Client(api_key=api_keys[current_idx])
                             try:
-                                response = model.generate_content(
-                                    content_to_send,
-                                    request_options={"timeout": 90}
+                                response = client.models.generate_content(
+                                    model='gemini-3.8-flash',
+                                    contents=content_to_send
                                 )
                                 raw_text = response.text
                                 st.session_state.active_key_idx = current_idx
@@ -317,8 +317,7 @@ with col2:
                             except Exception as api_err:
                                 last_err = api_err
                                 err_str = str(api_err)
-                                if any(code in err_str for code in ["429", "Quota", "quota", "400", "API_KEY_INVALID"]):
-                                    # 한도 초과 또는 오타가 난 키는 건너뛰고 다음 키로 즉시 시도
+                                if any(code in err_str for code in ["429", "Quota", "quota", "400", "401", "API_KEY_INVALID"]):
                                     continue
                                 elif "504" in err_str or "Deadline" in err_str:
                                     time.sleep(1)
@@ -327,7 +326,7 @@ with col2:
                                     raise api_err
                         
                         if not raw_text and last_err:
-                            raise Exception(f"등록된 {total_keys}개의 API 키를 모두 시도했으나 실패했습니다. Secrets의 키 문자열을 확인해 주세요. ({str(last_err)})")
+                            raise Exception(f"등록된 {total_keys}개의 API 키를 모두 시도했으나 실패했습니다. ({str(last_err)})")
                         
                         if raw_text and raw_text.strip():
                             report_text, summary_list = extract_summary_list(raw_text)
