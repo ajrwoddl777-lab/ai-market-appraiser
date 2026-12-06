@@ -144,14 +144,14 @@ def strip_html(text):
     return re.sub(r'<[^>]+>', '', str(text)).replace("&quot;", '"').replace("&amp;", "&").strip()
 
 # -----------------------------------------------------------------------------
-# NAVER API HUB 공식 엔드포인트 (openapi.apigw.ntruss.com/search/v1/{endpoint})
+# NAVER API HUB 공식 게이트웨이 (naverapihub.apigw.ntruss.com/search/v1/{endpoint})
 # -----------------------------------------------------------------------------
 def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=None):
-    """NAVER API HUB 공식 규격(GET https://openapi.apigw.ntruss.com/search/v1/{endpoint})으로 호출합니다."""
+    """NAVER API HUB 공식 규격(GET https://naverapihub.apigw.ntruss.com/search/v1/{endpoint})으로 호출합니다."""
     if not client_id or not client_secret:
         return [], "키 미설정"
     enc_q = urllib.parse.quote(query)
-    url = f"https://openapi.apigw.ntruss.com/search/v1/{endpoint}?query={enc_q}&display={display}"
+    url = f"https://naverapihub.apigw.ntruss.com/search/v1/{endpoint}?query={enc_q}&display={display}"
     if sort:
         url += f"&sort={sort}"
 
