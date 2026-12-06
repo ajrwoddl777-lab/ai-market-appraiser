@@ -144,14 +144,14 @@ def strip_html(text):
     return re.sub(r'<[^>]+>', '', str(text)).replace("&quot;", '"').replace("&amp;", "&").strip()
 
 # -----------------------------------------------------------------------------
-# NAVER API HUB (네이버 클라우드 플랫폼 전용 게이트웨이) 실시간 시세 조회 엔진
+# NAVER API HUB (네이버 클라우드 플랫폼 전용 엔드포인트) 실시간 시세 조회 엔진
 # -----------------------------------------------------------------------------
 def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=None):
-    """NAVER API HUB (naveropenapi.apigw.ntruss.com) 규격으로 검색 API를 호출합니다."""
+    """NAVER API HUB 공식 URL(/naver/search/v1/{endpoint}.json)로 검색 API를 호출합니다."""
     if not client_id or not client_secret:
         return [], "키 미설정"
     enc_q = urllib.parse.quote(query)
-    url = f"https://naveropenapi.apigw.ntruss.com/v1/search/{endpoint}.json?query={enc_q}&display={display}"
+    url = f"https://naveropenapi.apigw.ntruss.com/naver/search/v1/{endpoint}.json?query={enc_q}&display={display}"
     if sort:
         url += f"&sort={sort}"
 
@@ -166,7 +166,7 @@ def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=No
     except urllib.error.HTTPError as he:
         err_body = ""
         try:
-            err_body = he.read().decode("utf-8")[:120]
+            err_body = he.read().decode("utf-8")[:150]
         except Exception:
             pass
         return [], f"HTTP {he.code}: {err_body or he.reason}"
