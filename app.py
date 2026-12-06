@@ -3,7 +3,7 @@ import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
 from PIL import Image
-from datetime import datetime
+from datetime import datetime, timedelta
 import io
 import json
 import re
@@ -25,6 +25,15 @@ if "purpose_input" not in st.session_state:
 if "appraisal_history" not in st.session_state:
     st.session_state.appraisal_history = []
 
+if "market_guide_cache" not in st.session_state:
+    st.session_state.market_guide_cache = {
+        "updated_at": "",
+        "content": ""
+    }
+
+if "refresh_days" not in st.session_state:
+    st.session_state.refresh_days = 3
+
 if "storage_synced" not in st.session_state:
     st.session_state.storage_synced = False
 
@@ -32,35 +41,55 @@ if "active_key_idx" not in st.session_state:
     st.session_state.active_key_idx = 0
 
 if not st.session_state.storage_synced:
-    if "restore_data" in st.query_params:
-        try:
-            raw_json = urllib.parse.unquote(st.query_params["restore_data"])
-            restored = json.loads(raw_json)
-            if isinstance(restored, list) and restored:
-                st.session_state.appraisal_history = restored
-        except Exception:
-            pass
+    if "restore_data" in st.query_params or "restore_guide" in st.query_params:
+        if "restore_data" in st.query_params:
+            try:
+                raw_json = urllib.parse.unquote(st.query_params["restore_data"])
+                restored = json.loads(raw_json)
+                if isinstance(restored, list) and restored:
+                    st.session_state.appraisal_history = restored
+            except Exception:
+                pass
+        if "restore_guide" in st.query_params:
+            try:
+                raw_guide = urllib.parse.unquote(st.query_params["restore_guide"])
+                restored_guide = json.loads(raw_guide)
+                if isinstance(restored_guide, dict) and restored_guide.get("content"):
+                    st.session_state.market_guide_cache = restored_guide
+            except Exception:
+                pass
         st.query_params.clear()
         st.session_state.storage_synced = True
     else:
         st.session_state.storage_synced = True
         components.html("""
             <script>
-            const saved = window.parent.localStorage.getItem('ai_market_history_v1');
+            const savedHist = window.parent.localStorage.getItem('ai_market_history_v1');
+            const savedGuide = window.parent.localStorage.getItem('ai_market_guide_v1');
             const url = new URL(window.parent.location.href);
-            if (saved && saved !== '[]' && !url.searchParams.has('restore_data')) {
-                url.searchParams.set('restore_data', encodeURIComponent(saved));
+            let needReload = false;
+            if (savedHist && savedHist !== '[]' && !url.searchParams.has('restore_data')) {
+                url.searchParams.set('restore_data', encodeURIComponent(savedHist));
+                needReload = true;
+            }
+            if (savedGuide && savedGuide !== '{}' && !url.searchParams.has('restore_guide')) {
+                url.searchParams.set('restore_guide', encodeURIComponent(savedGuide));
+                needReload = true;
+            }
+            if (needReload) {
                 window.parent.location.replace(url.toString());
             }
             </script>
         """, height=0, width=0)
 
 def sync_to_local_storage():
-    """현재 보관함 데이터를 브라우저 localStorage에 영구 기록합니다."""
-    encoded = urllib.parse.quote(json.dumps(st.session_state.appraisal_history, ensure_ascii=False))
+    """보관함 및 최신 시세 기준표 데이터를 브라우저 localStorage에 영구 기록합니다."""
+    encoded_hist = urllib.parse.quote(json.dumps(st.session_state.appraisal_history, ensure_ascii=False))
+    encoded_guide = urllib.parse.quote(json.dumps(st.session_state.market_guide_cache, ensure_ascii=False))
     components.html(f"""
         <script>
-        window.parent.localStorage.setItem('ai_market_history_v1', decodeURIComponent("{encoded}"));
+        window.parent.localStorage.setItem('ai_market_history_v1', decodeURIComponent("{encoded_hist}"));
+        window.parent.localStorage.setItem('ai_market_guide_v1', decodeURIComponent("{encoded_guide}"));
         </script>
     """, height=0, width=0)
 
@@ -91,6 +120,74 @@ def get_api_key_list():
     if single_raw and single_raw not in keys:
         keys.append(single_raw)
     return keys
+
+@st.cache_data(ttl=604800, show_spinner=False)
+def fetch_latest_market_prices(bucket_id, api_keys_tuple):
+    """구글 실시간 검색(Google Search Grounding)을 1회만 호출해 최신 시세 기준표를 생성·캐싱합니다."""
+    today_str = datetime.now().strftime("%Y년 %m월 %d일")
+    search_prompt = f"""
+    오늘은 {today_str}이야. 한국 다나와, 중고나라, 번개장터, 당근마켓의 최신 거래 시세를 웹 검색으로 확인해서
+    중고 감정 평가 시 참고할 핵심 시세 기준표를 간결하게 요약해 줘. (전체 1,200자 이내 개조식)
+
+    [필수 포함 항목]
+    1. PC 주요 부품(신품 최저가 및 현재 중고 평균 시세):
+       - CPU: 라이젠 5600 / 5600X / 5700X3D / 7500F / 7800X3D, 인텔 i5-12400F / 13400F / 14400F
+       - 그래픽카드: RTX 3060 / 3060Ti / 3070 / 3080 / 4060 / 4060Ti / 4070 / 4070 SUPER / RX 6600 / 7600
+       - 메모리(RAM): DDR4 16GB(1장) 신품/중고 시세 및 32GB(16GBx2) 기준가, DDR5 16GB/32GB 시세
+       - SSD/파워/조립 완본체 평균 감가율
+    2. 스마트폰·태블릿 주요 인기 모델 중고 시세:
+       - 갤럭시 S23 / S24 / S25 울트라 시리즈, 갤럭시 탭 S9 / S10 시리즈, 아이폰 14 / 15 / 16 프로 시리즈
+    3. 최근 특이 시세 변동 사항(급등 또는 급락한 부품이 있다면 명시)
+    """
+    total_keys = len(api_keys_tuple)
+    for idx in range(total_keys):
+        client = genai.Client(api_key=api_keys_tuple[idx])
+        try:
+            response = client.models.generate_content(
+                model='gemini-3.8-flash',
+                contents=search_prompt,
+                config=types.GenerateContentConfig(
+                    tools=[{"google_search": {}}],
+                    thinking_config=types.ThinkingConfig(thinking_budget=0)
+                )
+            )
+            if response.text and response.text.strip():
+                return response.text.strip()
+        except Exception as e:
+            err_str = str(e)
+            if any(code in err_str for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
+                time.sleep(1.5)
+            continue
+    return ""
+
+def is_guide_expired(updated_at_str, days_interval):
+    """저장된 시세 기준표가 선택한 갱신 주기(1~7일)를 초과했는지 확인합니다."""
+    if not updated_at_str:
+        return True
+    try:
+        last_dt = datetime.strptime(updated_at_str, "%Y-%m-%d %H:%M")
+        return datetime.now() - last_dt >= timedelta(days=days_interval)
+    except Exception:
+        return True
+
+def ensure_market_guide(api_keys, days_interval, force_refresh=False):
+    """갱신 주기가 도래했거나 수동 새로고침 요청 시 최신 시세표를 갱신하고 반환합니다."""
+    cache = st.session_state.market_guide_cache
+    if force_refresh or is_guide_expired(cache.get("updated_at", ""), days_interval) or not cache.get("content"):
+        # 주기 버킷 ID 생성 (수동 갱신 시 현재 초 단위 타임스탬프로 새 캐시 생성)
+        if force_refresh:
+            bucket_id = f"manual_{int(time.time())}"
+        else:
+            bucket_id = f"auto_{days_interval}d_{int(time.time() // (days_interval * 86400))}"
+        new_content = fetch_latest_market_prices(bucket_id, tuple(api_keys))
+        if new_content:
+            now_formatted = datetime.now().strftime("%Y-%m-%d %H:%M")
+            st.session_state.market_guide_cache = {
+                "updated_at": now_formatted,
+                "content": new_content
+            }
+            sync_to_local_storage()
+    return st.session_state.market_guide_cache
 
 def optimize_image(uploaded_file, total_count=1):
     """이미지 장수에 맞춰 해상도와 압축률을 조절해 분석 속도를 높이고 타임아웃을 방지합니다."""
@@ -165,7 +262,7 @@ components.html("""
 """, height=0, width=0)
 
 # -----------------------------------------------------------------------------
-# 2. API 설정 및 다중 키 로드
+# 2. API 설정, 다중 키 로드 및 주기적 시세 설정 바
 # -----------------------------------------------------------------------------
 api_keys = get_api_key_list()
 if not api_keys:
@@ -173,7 +270,40 @@ if not api_keys:
     st.stop()
 
 st.title("🔍 AI 종합 중고매물 감정평가사")
-st.markdown(f"**여러 매물 스크린샷을 올리면 각각 모두 판독합니다. (연결된 무료 API 키: {len(api_keys)}개 자동 순환 대기 중)**")
+
+# 상단 상태 및 시세 갱신 주기 설정 바
+top_col1, top_col2, top_col3 = st.columns([2.2, 1.3, 1.1])
+with top_col1:
+    updated_label = st.session_state.market_guide_cache.get("updated_at") or "첫 판독 시 자동 수집"
+    st.markdown(f"**연결된 무료 키: {len(api_keys)}개 순환 중 | 📅 시세 기준: `{updated_label}`**")
+
+with top_col2:
+    cycle_options = {
+        "1일 (24시간마다 갱신)": 1,
+        "2일마다 시세 갱신": 2,
+        "3일마다 시세 갱신 (추천)": 3,
+        "5일마다 시세 갱신": 5,
+        "7일 (1주일마다 갱신)": 7
+    }
+    selected_cycle_label = st.selectbox(
+        "시세 자동 갱신 주기",
+        list(cycle_options.keys()),
+        index=2,
+        label_visibility="collapsed"
+    )
+    st.session_state.refresh_days = cycle_options[selected_cycle_label]
+
+with top_col3:
+    manual_refresh_btn = st.button("🔄 지금 시세 갱신", use_container_width=True)
+
+if manual_refresh_btn:
+    with st.spinner("오늘자 최신 시세표를 웹에서 새로 수집하고 있습니다... (약 5~10초)"):
+        ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=True)
+        st.rerun()
+
+if st.session_state.market_guide_cache.get("content"):
+    with st.expander(f"📈 현재 적용 중인 최신 시세 기준표 보기 (기준일: {st.session_state.market_guide_cache['updated_at']})", expanded=False):
+        st.markdown(st.session_state.market_guide_cache["content"])
 
 # -----------------------------------------------------------------------------
 # 3. 레이아웃 분할
@@ -232,13 +362,21 @@ with col2:
             if not uploaded_files and not st.session_state.seller_input.strip():
                 st.warning("⚠️ 사진을 업로드하거나 텍스트를 입력해 주세요. (둘 중 하나는 필수입니다)")
             else:
-                with st.spinner("AI가 업로드된 모든 매물을 빠르게 분석 중입니다..."):
+                with st.spinner("AI가 최신 시세 기준표를 반영해 매물을 분석 중입니다..."):
                     try:
+                        # 선택한 주기(1~7일)가 지났으면 1회 자동 갱신, 안 지났으면 저장된 시세표 즉시 사용
+                        current_guide = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=False)
+                        guide_text = current_guide.get("content", "")
+                        guide_date = current_guide.get("updated_at", "기본 기준")
+
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
                         
                         base_prompt = f"""
                         너는 냉정하고 정확한 중고 물품 감정평가사야.
                         사용자의 구매 목적: [{purpose_text}]
+                        
+                        [최신 시장 시세 기준표 (수집일시: {guide_date})]
+                        {guide_text if guide_text else "일반적인 한국 중고 거래 시세 기준 적용"}
                         
                         [매우 중요한 다중 이미지 판독 규칙]
                         - 사용자가 여러 장의 이미지를 올렸을 때, 판매자 닉네임·가격·제품이 서로 다른 '별개의 매물들'이라면 절대 1개만 분석하고 나머지를 생략하지 마!
@@ -249,7 +387,7 @@ with col2:
                         if category == "PC / 조립컴퓨터 / 노트북":
                             base_prompt += """
                             [PC 특수 규칙]
-                            - 최근 RAM 시세 폭등(DDR4 16GB 신품 1장 약 6.5만 원)을 반영할 것.
+                            - 위 최신 시장 시세 기준표의 RAM·GPU·CPU 시세를 최우선으로 반영해 적정 중고가를 산정할 것.
                             - 개발/다중 작업용 32GB 램 충족 여부, CPU·SSD·파워 구성을 냉정히 평가할 것.
                             """
                             
@@ -297,7 +435,7 @@ with col2:
                             for file in uploaded_files:
                                 content_to_send.append(optimize_image(file, total_count=total_imgs))
                         
-                        # 최신 google-genai SDK 기반 다중 무료 키 자동 순환 + 고속 응답(thinking_budget=0)
+                        # 다중 무료 키 자동 순환 + 503/504 재시도 + 고속 응답
                         raw_text = ""
                         last_err = None
                         total_keys = len(api_keys)
@@ -322,8 +460,8 @@ with col2:
                                 err_str = str(api_err)
                                 if any(code in err_str for code in ["429", "Quota", "quota", "400", "401", "API_KEY_INVALID"]):
                                     continue
-                                elif "504" in err_str or "Deadline" in err_str:
-                                    time.sleep(1)
+                                elif any(code in err_str for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
+                                    time.sleep(1.5)
                                     continue
                                 else:
                                     raise api_err
