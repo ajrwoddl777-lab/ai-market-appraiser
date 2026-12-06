@@ -10,6 +10,13 @@ import re
 import time
 import urllib.parse
 
+# 실시간 웹 검색 모듈 로드 (429 없는 무료 실시간 시세 수집용)
+try:
+    from duckduckgo_search import DDGS
+    HAS_DDGS = True
+except ImportError:
+    HAS_DDGS = False
+
 # -----------------------------------------------------------------------------
 # 0. 세션 상태 초기화 및 브라우저 로컬 스토리지 복원
 # -----------------------------------------------------------------------------
@@ -25,7 +32,6 @@ if "purpose_input" not in st.session_state:
 if "appraisal_history" not in st.session_state:
     st.session_state.appraisal_history = []
 
-# 시세 기준표 누적 히스토리 리스트 (최신순 정렬: index 0이 가장 최신)
 if "market_guide_history" not in st.session_state:
     st.session_state.market_guide_history = []
 
@@ -58,7 +64,6 @@ if not st.session_state.storage_synced:
             try:
                 raw_guide = urllib.parse.unquote(st.query_params["restore_guide"])
                 restored_guide = json.loads(raw_guide)
-                # 구버전 단일 dict 데이터와 신버전 누적 list 데이터 모두 호환 복원
                 if isinstance(restored_guide, list) and restored_guide:
                     st.session_state.market_guide_history = restored_guide
                 elif isinstance(restored_guide, dict) and restored_guide.get("content"):
@@ -95,7 +100,6 @@ if not st.session_state.storage_synced:
 
 def sync_to_local_storage():
     """보관함 및 누적 시세 기준표 히스토리를 브라우저 localStorage에 영구 기록합니다."""
-    # 브라우저 용량 보호를 위해 시세 기준표는 최신 30개까지 누적 유지
     st.session_state.market_guide_history = st.session_state.market_guide_history[:30]
     encoded_hist = urllib.parse.quote(json.dumps(st.session_state.appraisal_history, ensure_ascii=False))
     encoded_guide = urllib.parse.quote(json.dumps(st.session_state.market_guide_history, ensure_ascii=False))
@@ -112,15 +116,12 @@ def reset_all_inputs():
     st.session_state.is_analyzing = False
 
 def trigger_analysis():
-    """판독 시작 버튼 클릭 시 중복 클릭 방지 상태를 활성화합니다."""
     st.session_state.is_analyzing = True
 
 def clean_key(raw_k):
-    """키 앞뒤의 공백, 따옴표, 줄바꿈 문자를 깨끗하게 제거합니다."""
     return str(raw_k).strip().strip('"').strip("'").replace("\n", "").replace("\r", "").strip()
 
 def get_api_key_list():
-    """Secrets에서 다중 키(GEMINI_API_KEYS) 또는 단일 키(GEMINI_API_KEY)를 정제해 불러옵니다."""
     keys = []
     multi_raw = st.secrets.get("GEMINI_API_KEYS", "")
     if multi_raw:
@@ -139,48 +140,101 @@ def get_api_key_list():
         keys.append(single_raw)
     return keys
 
-@st.cache_data(ttl=604800, show_spinner=False)
-def fetch_latest_market_prices(bucket_id, api_keys_tuple):
-    """무료 티어 쿼터 차단을 피하기 위해 표준 생성 모드로 핵심 시세 기준표를 생성·캐싱합니다."""
-    today_str = datetime.now().strftime("%Y년 %m월 %d일")
-    guide_prompt = f"""
-    기준일: {today_str}
-    한국 다나와, 중고나라, 번개장터, 당근마켓의 최신 중고 거래 시세를 바탕으로
-    중고 감정 평가 시 참고할 핵심 시세 기준표를 깔끔한 개조식 표/리스트로 정리해 줘. (전체 1,200자 이내)
+def web_search_snippets(queries, max_results_per_query=4):
+    """파이썬 DDGS로 실제 다나와·중고나라·번개장터·당근마켓 웹 검색 스니펫을 수집합니다."""
+    if not HAS_DDGS:
+        return ""
+    collected = []
+    try:
+        with DDGS() as ddgs:
+            for q in queries:
+                try:
+                    results = list(ddgs.text(q, region="kr-kr", max_results=max_results_per_query))
+                    for r in results:
+                        title = r.get("title", "").strip()
+                        body = r.get("body", "").strip()
+                        if title or body:
+                            collected.append(f"- [{q}] {title}: {body}")
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return "\n".join(collected[:25])
 
-    [필수 포함 항목]
-    1. PC 주요 부품 (신품 최저가 및 현재 적정 중고 거래 시세):
-       - CPU: 라이젠 5600 / 5600G / 5600X / 5700X3D / 7500F / 7800X3D, 인텔 i5-12400F / 13400F / 14400F
-       - 그래픽카드: RTX 3060 / 3060Ti / 3070 / 3080 / 4060 / 4060Ti / 4070 / 4070 SUPER / RX 6600 / 7600
-       - 메모리(RAM): DDR4 16GB(1장) 신품 약 6.5만 원 기준 중고 시세 및 32GB(16GBx2) 기준가, DDR5 16GB/32GB 시세
-       - SSD / 파워 / 조립 완본체 평균 감가율
-    2. 스마트폰·태블릿 주요 인기 모델 중고 시세:
-       - 갤럭시 S23 / S24 / S25 울트라 시리즈, 갤럭시 탭 S9 / S10 시리즈, 아이폰 14 / 15 / 16 프로 시리즈
-    3. 중고 매물 감가 및 바가지 판별 핵심 기준 3줄 요약
-    """
-    total_keys = len(api_keys_tuple)
-    last_err_msg = ""
-    for idx in range(total_keys):
-        client = genai.Client(api_key=api_keys_tuple[idx])
+def call_gemini_with_rotation(api_keys, contents):
+    """등록된 무료 API 키를 순환하며 호출하고 429/503/504를 자동 방어합니다."""
+    raw_text = ""
+    last_err = None
+    total_keys = len(api_keys)
+    start_idx = st.session_state.active_key_idx % total_keys
+
+    for offset in range(total_keys):
+        current_idx = (start_idx + offset) % total_keys
+        client = genai.Client(api_key=api_keys[current_idx])
         try:
             response = client.models.generate_content(
                 model='gemini-3.8-flash',
-                contents=guide_prompt,
+                contents=contents,
                 config=types.GenerateContentConfig(
                     thinking_config=types.ThinkingConfig(thinking_budget=0)
                 )
             )
-            if response.text and response.text.strip():
-                return response.text.strip(), ""
-        except Exception as e:
-            last_err_msg = str(e)
-            if any(code in last_err_msg for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
+            raw_text = response.text
+            st.session_state.active_key_idx = current_idx
+            return raw_text, ""
+        except Exception as api_err:
+            last_err = api_err
+            err_str = str(api_err)
+            if any(code in err_str for code in ["429", "Quota", "quota", "400", "401", "API_KEY_INVALID"]):
+                continue
+            elif any(code in err_str for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
                 time.sleep(1.5)
-            continue
-    return "", last_err_msg
+                continue
+            else:
+                return "", err_str
+    return "", str(last_err) if last_err else "모든 키 응답 실패"
+
+@st.cache_data(ttl=604800, show_spinner=False)
+def fetch_latest_market_prices(bucket_id, api_keys_tuple):
+    """실제 한국 웹(다나와·중고나라·번개장터) 검색 결과와 AI를 결합해 정밀 시세 기준표를 생성합니다."""
+    today_str = datetime.now().strftime("%Y년 %m월 %d일")
+    year_month = datetime.now().strftime("%Y년 %m월")
+
+    # 1단계: 파이썬으로 실제 웹 검색 데이터 수집
+    market_queries = [
+        f"{year_month} 라이젠 5600 5600X 5700X3D 7500F 중고 시세 중고나라 번개장터",
+        f"{year_month} RTX 3060 3070 4060 4060Ti 4070 중고 시세 중고나라 번개장터",
+        f"{year_month} DDR4 16GB 32GB DDR5 램 다나와 신품 최저가 중고 시세",
+        f"{year_month} 조립컴퓨터 완본체 5600 3070 4060 당근마켓 중고나라 시세",
+        f"{year_month} 갤럭시 S24 S25 울트라 갤럭시탭 S9 아이폰 15 프로 중고 시세"
+    ]
+    web_data = web_search_snippets(market_queries, max_results_per_query=4)
+
+    guide_prompt = f"""
+    기준일: {today_str}
+    아래 [실시간 한국 웹 검색 시세 데이터]를 최우선 근거로 삼아, 중고 거래 감정 시 참고할 핵심 시세 기준표를 정리해 줘.
+    (업자 매입가가 아닌 '개인 간 정상 실거래가 범위' 기준으로 작성, 전체 1,300자 이내 개조식)
+
+    [실시간 한국 웹 검색 시세 데이터]
+    {web_data if web_data else "웹 검색 결과 없음 - 현재 한국 중고 거래 실거래 평균 시세 적용"}
+
+    [필수 포함 항목]
+    1. PC 주요 부품 (신품 최저가 / 개인 간 정상 중고 실거래가 범위):
+       - CPU: 라이젠 5600 / 5600G / 5600X / 5700X3D / 7500F / 7800X3D, 인텔 i5-12400F / 13400F / 14400F
+       - 그래픽카드: RTX 3060 / 3060Ti / 3070 / 3080 / 4060 / 4060Ti / 4070 / 4070 SUPER / RX 6600 / 7600
+       - 메모리(RAM): DDR4 16GB(1장) 신품·중고 시세 및 32GB(16GBx2) 기준가, DDR5 16GB/32GB 시세
+       - SSD / 파워 / 조립 완본체 정상 거래가 범위
+    2. 스마트폰·태블릿 주요 인기 모델 중고 실거래가:
+       - 갤럭시 S23 / S24 / S25 울트라 시리즈, 갤럭시 탭 S9 / S10 시리즈, 아이폰 14 / 15 / 16 프로 시리즈
+    3. 실제 시장 거래 가격 반영 핵심 원칙 3줄 요약
+    """
+    text, err = call_gemini_with_rotation(list(api_keys_tuple), [guide_prompt])
+    if text and text.strip():
+        source_tag = "🌐 웹 실거래 검색 반영" if web_data else "📊 AI 기준 시세 반영"
+        return f"**[{source_tag}]**\n\n{text.strip()}", ""
+    return "", err
 
 def is_guide_expired(updated_at_str, days_interval):
-    """가장 최근 시세 기준표가 선택한 갱신 주기(1~7일)를 초과했는지 확인합니다."""
     if not updated_at_str:
         return True
     try:
@@ -190,7 +244,6 @@ def is_guide_expired(updated_at_str, days_interval):
         return True
 
 def ensure_market_guide(api_keys, days_interval, force_refresh=False):
-    """갱신 주기가 도래했거나 수동 새로고침 요청 시 새 시세표를 생성해 히스토리 맨 앞에 누적 저장합니다."""
     history = st.session_state.market_guide_history
     latest_entry = history[0] if history else None
     latest_date = latest_entry.get("updated_at", "") if latest_entry else ""
@@ -198,7 +251,7 @@ def ensure_market_guide(api_keys, days_interval, force_refresh=False):
     if force_refresh or is_guide_expired(latest_date, days_interval) or not latest_entry:
         if force_refresh:
             bucket_id = f"manual_{int(time.time())}"
-            mode_label = "수동 갱신"
+            mode_label = "수동 웹검색 갱신"
         else:
             bucket_id = f"auto_{days_interval}d_{int(time.time() // (days_interval * 86400))}"
             mode_label = f"{days_interval}일 주기 자동"
@@ -211,7 +264,6 @@ def ensure_market_guide(api_keys, days_interval, force_refresh=False):
                 "content": new_content,
                 "mode": mode_label
             }
-            # 기존 시세표를 덮어쓰지 않고 맨 앞에 누적 추가
             st.session_state.market_guide_history.insert(0, new_entry)
             st.session_state.market_guide_error = ""
             sync_to_local_storage()
@@ -222,8 +274,33 @@ def ensure_market_guide(api_keys, days_interval, force_refresh=False):
 
     return latest_entry, True
 
+def extract_search_keywords_from_input(api_keys, seller_text, compressed_images):
+    """업로드된 이미지/텍스트에서 핀셋 시세 검색용 핵심 모델명 쿼리 2~3개를 빠르게 추출합니다."""
+    if not HAS_DDGS:
+        return []
+    year_month = datetime.now().strftime("%Y년 %m월")
+    extract_prompt = f"""
+    첨부된 매물 이미지와 텍스트에서 판매 중인 모든 제품의 핵심 모델명·주요 스펙을 파악해,
+    한국 중고거래(중고나라·번개장터·당근마켓) 실제 판매 시세를 웹 검색하기 위한 검색어 2~3개만 JSON 배열로 출력해 줘.
+    예시: ["{year_month} 라이젠 5600G RTX 3070 본체 중고 시세", "{year_month} 아이폰 15 프로 256GB 중고 시세"]
+    다른 설명 없이 오직 JSON 배열만 출력할 것.
+    """
+    if seller_text:
+        extract_prompt += f"\n[판매글]\n{seller_text}"
+
+    content = [extract_prompt] + compressed_images
+    raw, _ = call_gemini_with_rotation(api_keys, content)
+    try:
+        match = re.search(r"\[.*?\]", raw, re.DOTALL)
+        if match:
+            queries = json.loads(match.group(0))
+            if isinstance(queries, list):
+                return [str(q).strip() for q in queries[:3] if str(q).strip()]
+    except Exception:
+        pass
+    return []
+
 def optimize_image(uploaded_file, total_count=1):
-    """이미지 장수에 맞춰 해상도와 압축률을 조절해 분석 속도를 높이고 타임아웃을 방지합니다."""
     max_size = 800 if total_count == 1 else 550
     quality = 80 if total_count == 1 else 72
     
@@ -237,7 +314,6 @@ def optimize_image(uploaded_file, total_count=1):
     return Image.open(buf)
 
 def extract_summary_list(raw_text):
-    """AI 응답 끝의 JSON 리스트 블록을 분리해 각 매물별 보관함 비교표 데이터로 변환합니다."""
     pattern = r"```json\s*(\[.*?\]|\{.*?\})\s*```"
     match = re.search(pattern, raw_text, re.DOTALL)
     summary_list = []
@@ -314,6 +390,9 @@ if not api_keys:
 
 st.title("🔍 AI 종합 중고매물 감정평가사")
 
+if not HAS_DDGS:
+    st.warning("⚠️ `requirements.txt`에 `duckduckgo-search`가 아직 반영되지 않았습니다. 깃허브 `requirements.txt`에 `duckduckgo-search`를 추가하시면 실시간 웹 시세 수집이 활성화됩니다.")
+
 guide_hist = st.session_state.market_guide_history
 latest_guide = guide_hist[0] if guide_hist else None
 
@@ -343,10 +422,10 @@ with top_col3:
     manual_refresh_btn = st.button("🔄 지금 시세 갱신", use_container_width=True, disabled=st.session_state.is_analyzing)
 
 if manual_refresh_btn:
-    with st.spinner("최신 시세 기준표를 생성해 누적 저장하고 있습니다... (약 3~5초)"):
+    with st.spinner("실제 웹 거래 시세를 검색해 누적 저장하고 있습니다... (약 5~8초)"):
         _, success = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=True)
         if success:
-            st.toast("✅ 새 시세 기준표가 누적 저장되었습니다!")
+            st.toast("✅ 실제 웹 검색 기반 시세 기준표가 누적 저장되었습니다!")
             st.rerun()
         else:
             err_detail = st.session_state.market_guide_error
@@ -435,7 +514,7 @@ with col1:
     
     btn_col1, btn_col2 = st.columns([2.5, 1.2])
     with btn_col1:
-        btn_label = "⏳ AI 정밀 판독 중... (잠시만 기다려주세요)" if st.session_state.is_analyzing else "🚀 AI 시세 판독 시작"
+        btn_label = "⏳ 실제 웹 시세 대조 판독 중..." if st.session_state.is_analyzing else "🚀 AI 시세 판독 시작"
         st.button(
             btn_label,
             type="primary",
@@ -447,7 +526,6 @@ with col1:
         st.button("🗑️ 전체 리셋", on_click=reset_all_inputs, use_container_width=True)
 
 with col2:
-    # 자동 스크롤 도착 지점 앵커
     st.markdown('<div id="result-scroll-anchor"></div>', unsafe_allow_html=True)
 
     tab_result, tab_history = st.tabs([
@@ -472,26 +550,49 @@ with col2:
             else:
                 st.markdown("""
                     <div class="analyzing-banner">
-                        🔍 AI가 업로드된 매물 정보와 최신 시세를 대조하며 정밀 감정 중입니다... (약 5~10초 소요)
+                        🌐 1단계: 매물 모델명 추출 → 2단계: 오늘자 실제 중고 시세 웹 검색 → 3단계: 정밀 감정 중...
                     </div>
                 """, unsafe_allow_html=True)
 
-                with st.spinner("매물 스펙 추출 및 적정 시세 계산 진행 중..."):
+                with st.spinner("실제 시장 호가와 스펙을 교차 검증하고 있습니다..."):
                     try:
+                        # 1. 주기적 시세 기준표 확인 및 자동 갱신
                         current_guide, _ = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=False)
                         guide_text = current_guide.get("content", "")
                         guide_date = current_guide.get("updated_at", "기본 기준")
 
+                        # 2. 이미지 압축 준비
+                        compressed_imgs = []
+                        if uploaded_files:
+                            total_imgs = len(uploaded_files)
+                            for file in uploaded_files:
+                                compressed_imgs.append(optimize_image(file, total_count=total_imgs))
+
+                        # 3. 해당 매물 모델명 핀셋 추출 후 실제 웹 시세 즉시 검색
+                        pinpoint_queries = extract_search_keywords_from_input(
+                            api_keys, st.session_state.seller_input, compressed_imgs
+                        )
+                        live_pinpoint_data = web_search_snippets(pinpoint_queries, max_results_per_query=4) if pinpoint_queries else ""
+
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
                         
                         base_prompt = f"""
-                        너는 냉정하고 정확한 중고 물품 감정평가사야.
+                        너는 실전 중고 거래 시장(당근마켓·중고나라·번개장터·다나와)의 실제 거래가를 정확히 꿰뚫고 있는 현실적이고 공정한 중고 물품 감정평가사야.
                         사용자의 구매 목적: [{purpose_text}]
                         
-                        [최신 시장 시세 기준표 (수집일시: {guide_date})]
-                        {guide_text if guide_text else "일반적인 한국 중고 거래 시세 기준 적용"}
+                        [1. 누적 시장 시세 기준표 (수집일시: {guide_date})]
+                        {guide_text if guide_text else "한국 중고 거래 실거래 평균 시세 적용"}
+
+                        [2. 이 매물 모델의 오늘자 실제 웹 검색 시세 데이터]
+                        {live_pinpoint_data if live_pinpoint_data else "상단 기준표 및 현재 한국 개인 간 실거래가 평균 기준 적용"}
+
+                        [매우 중요한 감정 원칙 - 현실적인 실거래가 반영]
+                        - 절대 업자 매입가나 비현실적인 최저가 기준으로 정상적인 매물을 무조건 '바가지'로 몰아가지 마!
+                        - 실제 당근마켓·중고나라·번개장터에서 개인 간에 정상 거래되는 시세 범위(±5~7% 직거래 호가 여유 포함)를 '적정 중고가'로 산정할 것.
+                        - 조립PC 완본체의 경우 단순 부품 최저가 합산 외에 케이스·쿨러·파워·조립 완성도와 상태 가치를 현실적으로 반영할 것.
+                        - 제시가가 적정 실거래가 범위 안에 들어오면 '적정 시세(구매 추천)', 적정가보다 저렴하면 '꿀매물', 적정가 상단보다 10% 이상 높을 때만 '다소 비쌈(네고 권장)'으로 공정하게 판정할 것.
                         
-                        [매우 중요한 다중 이미지 판독 규칙]
+                        [다중 이미지 판독 규칙]
                         - 사용자가 여러 장의 이미지를 올렸을 때, 판매자 닉네임·가격·제품이 서로 다른 '별개의 매물들'이라면 절대 1개만 분석하고 나머지를 생략하지 마!
                         - 반드시 올라온 **모든 매물(1번 매물, 2번 매물, 3번 매물...)** 각각에 대해 아래 양식대로 개별 감정 보고서를 전부 작성해 줘.
                         - 반대로 여러 장이 '동일한 1개 매물의 상세 사진들'일 경우에만 1개의 통합 보고서로 작성해 줘.
@@ -500,25 +601,25 @@ with col2:
                         if category == "PC / 조립컴퓨터 / 노트북":
                             base_prompt += """
                             [PC 특수 규칙]
-                            - 위 최신 시장 시세 기준표의 RAM·GPU·CPU 시세를 최우선으로 반영해 적정 중고가를 산정할 것.
-                            - 개발/다중 작업용 32GB 램 충족 여부, CPU·SSD·파워 구성을 냉정히 평가할 것.
+                            - 위 실시간 웹 검색 시세 및 기준표의 CPU·GPU·RAM 시세를 최우선으로 반영할 것.
+                            - 개발/다중 작업용 32GB 램 충족 여부, CPU·SSD·파워 구성을 객관적으로 평가할 것.
                             """
                             
                         format_prompt = """
                         [출력 양식 (서로 다른 매물이 여러 개면 매물마다 구분선 --- 을 넣고 아래 양식을 반복 출력할 것)]
                         ### 🏷️ [매물 번호/판매자명] 제품 식별 및 스펙 요약
-                        - (모델명 / 핵심 스펙 / 상태 특이사항 / 추정 신품가)
+                        - (모델명 / 핵심 스펙 / 상태 특이사항 / 신품가 및 부품별 실거래 가치)
                         
-                        ### 💰 시세 평가
+                        ### 💰 실거래 시세 평가
                         - **판매자 제시가:** OOO 원
-                        - **AI 산정 적정 중고가:** OOO 원 ~ OOO 원
-                        - **가격 차이:** (적정가 대비 비쌈/적정/꿀매물 명시)
+                        - **실제 시장 적정 중고가:** OOO 원 ~ OOO 원 (당근·중고나라·번개장터 실거래 기준)
+                        - **가격 판정:** (꿀매물 / 적정 시세 / 네고 권장 / 고가 매물 중 명확히 표기 및 차액 설명)
                         
                         ### 💡 구매 목적 적합성 및 최종 판독
-                        (바가지 여부 및 지정된 목적 적합성 2~3줄 핵심 결론)
+                        (실거래가 대비 메리트 및 지정된 구매 목적 적합성 2~3줄 핵심 결론)
                         
                         ### 💬 당근 채팅 네고 멘트
-                        > (바로 복사해 보낼 수 있는 정중한 가격 조율 문구 2줄 이내)
+                        > (적정 시세라면 쿨거래 인사 멘트, 네고가 필요하면 정중한 가격 조율 문구 2줄 이내)
                         
                         ### ✅ 직거래 필수 체크리스트
                         - (핵심 점검 항목 3가지)
@@ -529,9 +630,9 @@ with col2:
                           {
                             "item_name": "판매자명/핵심스펙 18자 이내",
                             "seller_price": "90만원",
-                            "fair_price": "63~68만원",
+                            "fair_price": "75~80만원",
                             "fit": "적합 또는 부적합",
-                            "score": 65,
+                            "score": 82,
                             "one_line": "한줄 핵심 평가 20자 이내"
                           }
                         ]
@@ -542,44 +643,11 @@ with col2:
                         if st.session_state.seller_input:
                             final_prompt += f"\n\n[판매글 텍스트]\n{st.session_state.seller_input}"
                         
-                        content_to_send = [final_prompt]
-                        if uploaded_files:
-                            total_imgs = len(uploaded_files)
-                            for file in uploaded_files:
-                                content_to_send.append(optimize_image(file, total_count=total_imgs))
+                        content_to_send = [final_prompt] + compressed_imgs
+                        raw_text, err_msg = call_gemini_with_rotation(api_keys, content_to_send)
                         
-                        raw_text = ""
-                        last_err = None
-                        total_keys = len(api_keys)
-                        start_idx = st.session_state.active_key_idx % total_keys
-
-                        for offset in range(total_keys):
-                            current_idx = (start_idx + offset) % total_keys
-                            client = genai.Client(api_key=api_keys[current_idx])
-                            try:
-                                response = client.models.generate_content(
-                                    model='gemini-3.8-flash',
-                                    contents=content_to_send,
-                                    config=types.GenerateContentConfig(
-                                        thinking_config=types.ThinkingConfig(thinking_budget=0)
-                                    )
-                                )
-                                raw_text = response.text
-                                st.session_state.active_key_idx = current_idx
-                                break
-                            except Exception as api_err:
-                                last_err = api_err
-                                err_str = str(api_err)
-                                if any(code in err_str for code in ["429", "Quota", "quota", "400", "401", "API_KEY_INVALID"]):
-                                    continue
-                                elif any(code in err_str for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
-                                    time.sleep(1.5)
-                                    continue
-                                else:
-                                    raise api_err
-                        
-                        if not raw_text and last_err:
-                            raise Exception(f"등록된 {total_keys}개의 API 키를 모두 시도했으나 실패했습니다. ({str(last_err)})")
+                        if not raw_text:
+                            raise Exception(f"등록된 {len(api_keys)}개의 API 키를 모두 시도했으나 실패했습니다. ({err_msg})")
                         
                         if raw_text and raw_text.strip():
                             report_text, summary_list = extract_summary_list(raw_text)
