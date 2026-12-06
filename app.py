@@ -45,6 +45,9 @@ if "active_key_idx" not in st.session_state:
 if "is_analyzing" not in st.session_state:
     st.session_state.is_analyzing = False
 
+if "working_naver_base" not in st.session_state:
+    st.session_state.working_naver_base = ""
+
 if not st.session_state.storage_synced:
     if "restore_data" in st.query_params or "restore_guide" in st.query_params:
         if "restore_data" in st.query_params:
@@ -144,20 +147,29 @@ def strip_html(text):
     return re.sub(r'<[^>]+>', '', str(text)).replace("&quot;", '"').replace("&amp;", "&").strip()
 
 # -----------------------------------------------------------------------------
-# NAVER API HUB (네이버 클라우드 플랫폼 전용 엔드포인트) 실시간 시세 조회 엔진
+# NAVER API HUB 자동 게이트웨이 탐지 및 실시간 시세 조회 엔진
 # -----------------------------------------------------------------------------
-def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=None):
-    """NAVER API HUB 공식 URL(/naver/search/v1/{endpoint}.json)로 검색 API를 호출합니다."""
-    if not client_id or not client_secret:
-        return [], "키 미설정"
+NAVER_GATEWAY_CANDIDATES = [
+    ("https://openapi.apigw.ntruss.com/naver/search/v1", "ncp"),
+    ("https://naveropenapi.apigw.ntruss.com/search/v1", "ncp"),
+    ("https://openapi.apigw.ntruss.com/search/v1", "ncp"),
+    ("https://naveropenapi.apigw.ntruss.com/naver-search/v1", "ncp"),
+    ("https://openapi.naver.com/v1/search", "legacy"),
+]
+
+def try_single_naver_request(base_url, auth_mode, endpoint, query, client_id, client_secret, display=5, sort=None):
     enc_q = urllib.parse.quote(query)
-    url = f"https://naveropenapi.apigw.ntruss.com/naver/search/v1/{endpoint}.json?query={enc_q}&display={display}"
+    url = f"{base_url}/{endpoint}.json?query={enc_q}&display={display}"
     if sort:
         url += f"&sort={sort}"
 
     req = urllib.request.Request(url)
-    req.add_header("X-NCP-APIGW-API-KEY-ID", client_id)
-    req.add_header("X-NCP-APIGW-API-KEY", client_secret)
+    if auth_mode == "ncp":
+        req.add_header("X-NCP-APIGW-API-KEY-ID", client_id)
+        req.add_header("X-NCP-APIGW-API-KEY", client_secret)
+    else:
+        req.add_header("X-Naver-Client-Id", client_id)
+        req.add_header("X-Naver-Client-Secret", client_secret)
 
     try:
         with urllib.request.urlopen(req, timeout=6) as res:
@@ -166,12 +178,32 @@ def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=No
     except urllib.error.HTTPError as he:
         err_body = ""
         try:
-            err_body = he.read().decode("utf-8")[:150]
+            err_body = he.read().decode("utf-8")[:140]
         except Exception:
             pass
-        return [], f"HTTP {he.code}: {err_body or he.reason}"
+        return None, f"[{base_url}] HTTP {he.code}: {err_body or he.reason}"
     except Exception as e:
-        return [], str(e)
+        return None, f"[{base_url}] {str(e)}"
+
+def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=None):
+    """성공하는 NAVER API HUB 게이트웨이 주소를 자동 탐색하여 호출합니다."""
+    if not client_id or not client_secret:
+        return [], "키 미설정"
+
+    candidates = list(NAVER_GATEWAY_CANDIDATES)
+    if st.session_state.working_naver_base:
+        saved_base = st.session_state.working_naver_base
+        candidates = [c for c in candidates if c[0] == saved_base] + [c for c in candidates if c[0] != saved_base]
+
+    last_err = ""
+    for base_url, auth_mode in candidates:
+        items, err = try_single_naver_request(base_url, auth_mode, endpoint, query, client_id, client_secret, display=display, sort=sort)
+        if items is not None:
+            st.session_state.working_naver_base = base_url
+            return items, ""
+        last_err = err
+
+    return [], last_err
 
 def query_naver_web_prices(query, client_id, client_secret, display=4):
     """웹문서(webkr) API에서 다나와·네이버 가격비교·컴퓨존 실제 신품 최저가 스니펫을 조회합니다."""
