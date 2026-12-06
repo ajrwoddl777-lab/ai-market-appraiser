@@ -10,6 +10,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
 
 # -----------------------------------------------------------------------------
 # 0. 세션 상태 초기화 및 브라우저 로컬 스토리지 복원
@@ -143,25 +144,32 @@ def strip_html(text):
     return re.sub(r'<[^>]+>', '', str(text)).replace("&quot;", '"').replace("&amp;", "&").strip()
 
 # -----------------------------------------------------------------------------
-# NAVER API HUB 오픈API 실시간 시세 조회 엔진 (웹문서 다나와 + 카페 중고나라 + 블로그)
+# NAVER API HUB (네이버 클라우드 플랫폼 전용 게이트웨이) 실시간 시세 조회 엔진
 # -----------------------------------------------------------------------------
 def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=None):
-    """NAVER API HUB (webkr, cafearticle, blog) 공통 호출 함수입니다."""
+    """NAVER API HUB (naveropenapi.apigw.ntruss.com) 규격으로 검색 API를 호출합니다."""
     if not client_id or not client_secret:
         return [], "키 미설정"
     enc_q = urllib.parse.quote(query)
-    url = f"https://openapi.naver.com/v1/search/{endpoint}.json?query={enc_q}&display={display}"
+    url = f"https://naveropenapi.apigw.ntruss.com/v1/search/{endpoint}.json?query={enc_q}&display={display}"
     if sort:
         url += f"&sort={sort}"
 
     req = urllib.request.Request(url)
-    req.add_header("X-Naver-Client-Id", client_id)
-    req.add_header("X-Naver-Client-Secret", client_secret)
+    req.add_header("X-NCP-APIGW-API-KEY-ID", client_id)
+    req.add_header("X-NCP-APIGW-API-KEY", client_secret)
 
     try:
         with urllib.request.urlopen(req, timeout=6) as res:
             data = json.loads(res.read().decode("utf-8"))
             return data.get("items", []), ""
+    except urllib.error.HTTPError as he:
+        err_body = ""
+        try:
+            err_body = he.read().decode("utf-8")[:120]
+        except Exception:
+            pass
+        return [], f"HTTP {he.code}: {err_body or he.reason}"
     except Exception as e:
         return [], str(e)
 
