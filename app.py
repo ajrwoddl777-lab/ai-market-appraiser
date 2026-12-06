@@ -9,13 +9,7 @@ import json
 import re
 import time
 import urllib.parse
-
-# 실시간 웹 검색 모듈 로드 (429 없는 무료 실시간 시세 수집용)
-try:
-    from duckduckgo_search import DDGS
-    HAS_DDGS = True
-except ImportError:
-    HAS_DDGS = False
+import urllib.request
 
 # -----------------------------------------------------------------------------
 # 0. 세션 상태 초기화 및 브라우저 로컬 스토리지 복원
@@ -81,14 +75,14 @@ if not st.session_state.storage_synced:
         components.html("""
             <script>
             const savedHist = window.parent.localStorage.getItem('ai_market_history_v1');
-            const savedGuide = window.parent.localStorage.getItem('ai_market_guide_v2') || window.parent.localStorage.getItem('ai_market_guide_v1');
+            const savedGuide = window.parent.localStorage.getItem('ai_market_guide_v3');
             const url = new URL(window.parent.location.href);
             let needReload = false;
             if (savedHist && savedHist !== '[]' && !url.searchParams.has('restore_data')) {
                 url.searchParams.set('restore_data', encodeURIComponent(savedHist));
                 needReload = true;
             }
-            if (savedGuide && savedGuide !== '[]' && savedGuide !== '{}' && !url.searchParams.has('restore_guide')) {
+            if (savedGuide && savedGuide !== '[]' && !url.searchParams.has('restore_guide')) {
                 url.searchParams.set('restore_guide', encodeURIComponent(savedGuide));
                 needReload = true;
             }
@@ -106,7 +100,7 @@ def sync_to_local_storage():
     components.html(f"""
         <script>
         window.parent.localStorage.setItem('ai_market_history_v1', decodeURIComponent("{encoded_hist}"));
-        window.parent.localStorage.setItem('ai_market_guide_v2', decodeURIComponent("{encoded_guide}"));
+        window.parent.localStorage.setItem('ai_market_guide_v3', decodeURIComponent("{encoded_guide}"));
         </script>
     """, height=0, width=0)
 
@@ -140,29 +134,109 @@ def get_api_key_list():
         keys.append(single_raw)
     return keys
 
-def web_search_snippets(queries, max_results_per_query=4):
-    """파이썬 DDGS로 실제 다나와·중고나라·번개장터·당근마켓 웹 검색 스니펫을 수집합니다."""
-    if not HAS_DDGS:
-        return ""
-    collected = []
+def get_naver_credentials():
+    cid = clean_key(st.secrets.get("NAVER_CLIENT_ID", ""))
+    csec = clean_key(st.secrets.get("NAVER_CLIENT_SECRET", ""))
+    return cid, csec
+
+def strip_html(text):
+    return re.sub(r'<[^>]+>', '', str(text)).replace("&quot;", '"').replace("&amp;", "&").strip()
+
+# -----------------------------------------------------------------------------
+# NAVER API HUB 오픈API 실시간 시세 조회 엔진 (웹문서 다나와 + 카페 중고나라 + 블로그)
+# -----------------------------------------------------------------------------
+def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=None):
+    """NAVER API HUB (webkr, cafearticle, blog) 공통 호출 함수입니다."""
+    if not client_id or not client_secret:
+        return [], "키 미설정"
+    enc_q = urllib.parse.quote(query)
+    url = f"https://openapi.naver.com/v1/search/{endpoint}.json?query={enc_q}&display={display}"
+    if sort:
+        url += f"&sort={sort}"
+
+    req = urllib.request.Request(url)
+    req.add_header("X-Naver-Client-Id", client_id)
+    req.add_header("X-Naver-Client-Secret", client_secret)
+
     try:
-        with DDGS() as ddgs:
-            for q in queries:
-                try:
-                    results = list(ddgs.text(q, region="kr-kr", max_results=max_results_per_query))
-                    for r in results:
-                        title = r.get("title", "").strip()
-                        body = r.get("body", "").strip()
-                        if title or body:
-                            collected.append(f"- [{q}] {title}: {body}")
-                except Exception:
-                    continue
-    except Exception:
-        pass
-    return "\n".join(collected[:25])
+        with urllib.request.urlopen(req, timeout=6) as res:
+            data = json.loads(res.read().decode("utf-8"))
+            return data.get("items", []), ""
+    except Exception as e:
+        return [], str(e)
+
+def query_naver_web_prices(query, client_id, client_secret, display=4):
+    """웹문서(webkr) API에서 다나와·네이버 가격비교·컴퓨존 실제 신품 최저가 스니펫을 조회합니다."""
+    items, err = call_naver_api("webkr", query, client_id, client_secret, display=display)
+    results = []
+    for item in items:
+        title = strip_html(item.get("title", ""))
+        desc = strip_html(item.get("description", ""))
+        if title or desc:
+            results.append(f"[웹/다나와] {title} — {desc[:110]}")
+    return results, err
+
+def query_naver_cafe_used(query, client_id, client_secret, display=4):
+    """카페(cafearticle) API에서 중고나라 등 실제 개인 간 중고 판매 게시글 가격 스니펫을 조회합니다."""
+    items, err = call_naver_api("cafearticle", query, client_id, client_secret, display=display, sort="date")
+    results = []
+    for item in items:
+        title = strip_html(item.get("title", ""))
+        desc = strip_html(item.get("description", ""))
+        cafe = strip_html(item.get("cafename", ""))
+        results.append(f"[{cafe}] {title} — {desc[:95]}")
+    return results, err
+
+def collect_verified_naver_market_data(client_id, client_secret):
+    """주요 PC 부품 및 모바일 기기의 다나와 웹 신품가와 중고나라 실거래 시세를 일괄 수집합니다."""
+    if not client_id or not client_secret:
+        return "", "네이버 API 키가 등록되지 않았습니다."
+
+    web_targets = [
+        "다나와 삼성전자 DDR5-5600 16GB 최저가",
+        "다나와 삼성전자 DDR4-3200 16GB 최저가",
+        "다나와 AMD 라이젠5 5600 최저가",
+        "다나와 AMD 라이젠5 7500F 최저가",
+        "다나와 지포스 RTX 4060 8GB 최저가",
+        "다나와 지포스 RTX 4060 Ti 최저가",
+        "다나와 지포스 RTX 4070 SUPER 최저가",
+        "다나와 삼성전자 1TB NVMe SSD 최저가"
+    ]
+
+    cafe_targets = [
+        "중고나라 라이젠 5600G RTX 3070 본체",
+        "중고나라 라이젠 5600X RTX 3070 본체",
+        "중고나라 RTX 3070 그래픽카드 판매",
+        "중고나라 갤럭시 S24 울트라 256GB 판매",
+        "중고나라 갤럭시탭 S9 울트라 판매"
+    ]
+
+    lines = ["### [1] 다나와·웹문서 실제 신품 최저가 검색 데이터"]
+    success_count = 0
+    last_err = ""
+
+    for wq in web_targets:
+        w_items, err = query_naver_web_prices(wq, client_id, client_secret, display=2)
+        if err:
+            last_err = err
+        for wi in w_items:
+            success_count += 1
+            lines.append(f"- {wi}")
+
+    lines.append("\n### [2] 네이버 카페(중고나라 등) 최신 실거래 매물 호가 데이터")
+    for cq in cafe_targets:
+        c_items, err = query_naver_cafe_used(cq, client_id, client_secret, display=3)
+        if err:
+            last_err = err
+        for ci in c_items:
+            success_count += 1
+            lines.append(f"- {ci}")
+
+    if success_count == 0:
+        return "", f"네이버 API 호출 결과가 없습니다. (상세 오류: {last_err})"
+    return "\n".join(lines), ""
 
 def call_gemini_with_rotation(api_keys, contents):
-    """등록된 무료 API 키를 순환하며 호출하고 429/503/504를 자동 방어합니다."""
     raw_text = ""
     last_err = None
     total_keys = len(api_keys)
@@ -195,43 +269,29 @@ def call_gemini_with_rotation(api_keys, contents):
     return "", str(last_err) if last_err else "모든 키 응답 실패"
 
 @st.cache_data(ttl=604800, show_spinner=False)
-def fetch_latest_market_prices(bucket_id, api_keys_tuple):
-    """실제 한국 웹(다나와·중고나라·번개장터) 검색 결과와 AI를 결합해 정밀 시세 기준표를 생성합니다."""
+def fetch_latest_market_prices(bucket_id, api_keys_tuple, naver_id, naver_secret):
+    """네이버 API HUB 실측 검색 데이터만을 근거로 시세 기준표를 생성합니다."""
     today_str = datetime.now().strftime("%Y년 %m월 %d일")
-    year_month = datetime.now().strftime("%Y년 %m월")
+    verified_naver_data, naver_err = collect_verified_naver_market_data(naver_id, naver_secret)
 
-    # 1단계: 파이썬으로 실제 웹 검색 데이터 수집
-    market_queries = [
-        f"{year_month} 라이젠 5600 5600X 5700X3D 7500F 중고 시세 중고나라 번개장터",
-        f"{year_month} RTX 3060 3070 4060 4060Ti 4070 중고 시세 중고나라 번개장터",
-        f"{year_month} DDR4 16GB 32GB DDR5 램 다나와 신품 최저가 중고 시세",
-        f"{year_month} 조립컴퓨터 완본체 5600 3070 4060 당근마켓 중고나라 시세",
-        f"{year_month} 갤럭시 S24 S25 울트라 갤럭시탭 S9 아이폰 15 프로 중고 시세"
-    ]
-    web_data = web_search_snippets(market_queries, max_results_per_query=4)
+    if not verified_naver_data:
+        return "", naver_err or "네이버 API 키(`NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`) 확인 필요"
 
     guide_prompt = f"""
     기준일: {today_str}
-    아래 [실시간 한국 웹 검색 시세 데이터]를 최우선 근거로 삼아, 중고 거래 감정 시 참고할 핵심 시세 기준표를 정리해 줘.
-    (업자 매입가가 아닌 '개인 간 정상 실거래가 범위' 기준으로 작성, 전체 1,300자 이내 개조식)
+    아래는 방금 네이버 API HUB(다나와 웹문서 신품 최저가 + 네이버 카페 중고나라 실거래 매물)에서 실측 수집한 실제 데이터야.
 
-    [실시간 한국 웹 검색 시세 데이터]
-    {web_data if web_data else "웹 검색 결과 없음 - 현재 한국 중고 거래 실거래 평균 시세 적용"}
+    [네이버 API HUB 실측 데이터]
+    {verified_naver_data}
 
-    [필수 포함 항목]
-    1. PC 주요 부품 (신품 최저가 / 개인 간 정상 중고 실거래가 범위):
-       - CPU: 라이젠 5600 / 5600G / 5600X / 5700X3D / 7500F / 7800X3D, 인텔 i5-12400F / 13400F / 14400F
-       - 그래픽카드: RTX 3060 / 3060Ti / 3070 / 3080 / 4060 / 4060Ti / 4070 / 4070 SUPER / RX 6600 / 7600
-       - 메모리(RAM): DDR4 16GB(1장) 신품·중고 시세 및 32GB(16GBx2) 기준가, DDR5 16GB/32GB 시세
-       - SSD / 파워 / 조립 완본체 정상 거래가 범위
-    2. 스마트폰·태블릿 주요 인기 모델 중고 실거래가:
-       - 갤럭시 S23 / S24 / S25 울트라 시리즈, 갤럭시 탭 S9 / S10 시리즈, 아이폰 14 / 15 / 16 프로 시리즈
-    3. 실제 시장 거래 가격 반영 핵심 원칙 3줄 요약
+    [절대 규칙 - 거짓 시세 생성 금지]
+    - 반드시 위 [네이버 API HUB 실측 데이터]에 적힌 실제 신품 최저가 숫자와 중고나라 실매물 호가를 기준으로 정리할 것!
+    - 절대 과거 옛날 가격(예: DDR5 16GB가 4~5만 원이라는 식의 옛날 기억)을 지어내지 말 것!
+    - 위 실측 데이터에 나온 신품 최저가를 먼저 정확히 표기하고, 그 신품가 대비 적정 중고 실거래가 범위(신품가의 65%~80% 수준 및 중고나라 실매물 호가 반영)를 깔끔하게 정리해 줘. (전체 1,400자 이내)
     """
     text, err = call_gemini_with_rotation(list(api_keys_tuple), [guide_prompt])
     if text and text.strip():
-        source_tag = "🌐 웹 실거래 검색 반영" if web_data else "📊 AI 기준 시세 반영"
-        return f"**[{source_tag}]**\n\n{text.strip()}", ""
+        return f"**[🟢 네이버 API HUB(다나와·중고나라) 실측 반영 완료]**\n\n{text.strip()}", ""
     return "", err
 
 def is_guide_expired(updated_at_str, days_interval):
@@ -243,7 +303,7 @@ def is_guide_expired(updated_at_str, days_interval):
     except Exception:
         return True
 
-def ensure_market_guide(api_keys, days_interval, force_refresh=False):
+def ensure_market_guide(api_keys, naver_id, naver_secret, days_interval, force_refresh=False):
     history = st.session_state.market_guide_history
     latest_entry = history[0] if history else None
     latest_date = latest_entry.get("updated_at", "") if latest_entry else ""
@@ -251,12 +311,12 @@ def ensure_market_guide(api_keys, days_interval, force_refresh=False):
     if force_refresh or is_guide_expired(latest_date, days_interval) or not latest_entry:
         if force_refresh:
             bucket_id = f"manual_{int(time.time())}"
-            mode_label = "수동 웹검색 갱신"
+            mode_label = "수동 네이버 실측 갱신"
         else:
             bucket_id = f"auto_{days_interval}d_{int(time.time() // (days_interval * 86400))}"
             mode_label = f"{days_interval}일 주기 자동"
 
-        new_content, err_msg = fetch_latest_market_prices(bucket_id, tuple(api_keys))
+        new_content, err_msg = fetch_latest_market_prices(bucket_id, tuple(api_keys), naver_id, naver_secret)
         if new_content:
             now_formatted = datetime.now().strftime("%Y-%m-%d %H:%M")
             new_entry = {
@@ -269,36 +329,51 @@ def ensure_market_guide(api_keys, days_interval, force_refresh=False):
             sync_to_local_storage()
             return new_entry, True
         else:
-            st.session_state.market_guide_error = err_msg or "응답 비어 있음"
+            st.session_state.market_guide_error = err_msg or "네이버 실측 데이터 수집 실패"
             return (latest_entry or {"updated_at": "", "content": ""}), False
 
     return latest_entry, True
 
-def extract_search_keywords_from_input(api_keys, seller_text, compressed_images):
-    """업로드된 이미지/텍스트에서 핀셋 시세 검색용 핵심 모델명 쿼리 2~3개를 빠르게 추출합니다."""
-    if not HAS_DDGS:
-        return []
-    year_month = datetime.now().strftime("%Y년 %m월")
-    extract_prompt = f"""
-    첨부된 매물 이미지와 텍스트에서 판매 중인 모든 제품의 핵심 모델명·주요 스펙을 파악해,
-    한국 중고거래(중고나라·번개장터·당근마켓) 실제 판매 시세를 웹 검색하기 위한 검색어 2~3개만 JSON 배열로 출력해 줘.
-    예시: ["{year_month} 라이젠 5600G RTX 3070 본체 중고 시세", "{year_month} 아이폰 15 프로 256GB 중고 시세"]
-    다른 설명 없이 오직 JSON 배열만 출력할 것.
+def pinpoint_naver_live_check(api_keys, naver_id, naver_secret, seller_text, compressed_images):
+    """개별 매물 판독 시, 매물의 정확한 모델명을 뽑아 다나와 웹 신품가 + 중고나라 실매물 호가를 즉시 조회합니다."""
+    if not naver_id or not naver_secret:
+        return ""
+
+    extract_prompt = """
+    첨부된 매물 이미지와 판매글 텍스트에서 핵심 제품/부품명(최대 3개)을 추출해 아래 JSON 형식으로만 답해 줘.
+    예시:
+    {
+      "web_queries": ["다나와 라이젠 5 5600G 최저가", "다나와 지포스 RTX 3070", "다나와 삼성전자 DDR4-3200 16GB 최저가"],
+      "used_queries": ["중고나라 5600G 3070 본체", "중고나라 RTX 3070"]
+    }
+    다른 말은 일절 쓰지 말고 JSON만 출력할 것.
     """
     if seller_text:
         extract_prompt += f"\n[판매글]\n{seller_text}"
 
-    content = [extract_prompt] + compressed_images
-    raw, _ = call_gemini_with_rotation(api_keys, content)
+    raw, _ = call_gemini_with_rotation(api_keys, [extract_prompt] + compressed_images)
+    web_qs, used_qs = [], []
     try:
-        match = re.search(r"\[.*?\]", raw, re.DOTALL)
+        match = re.search(r"\{.*?\}", raw, re.DOTALL)
         if match:
-            queries = json.loads(match.group(0))
-            if isinstance(queries, list):
-                return [str(q).strip() for q in queries[:3] if str(q).strip()]
+            parsed = json.loads(match.group(0))
+            web_qs = parsed.get("web_queries", [])[:3]
+            used_qs = parsed.get("used_queries", [])[:2]
     except Exception:
         pass
-    return []
+
+    live_lines = []
+    for wq in web_qs:
+        w_items, _ = query_naver_web_prices(str(wq), naver_id, naver_secret, display=2)
+        for wi in w_items:
+            live_lines.append(f"- {wi}")
+
+    for uq in used_qs:
+        c_items, _ = query_naver_cafe_used(str(uq), naver_id, naver_secret, display=3)
+        for ci in c_items:
+            live_lines.append(f"- [중고나라 실매물] {ci}")
+
+    return "\n".join(live_lines)
 
 def optimize_image(uploaded_file, total_count=1):
     max_size = 800 if total_count == 1 else 550
@@ -384,23 +459,25 @@ components.html("""
 # 2. API 설정, 다중 키 로드 및 주기적 시세 설정 바
 # -----------------------------------------------------------------------------
 api_keys = get_api_key_list()
+naver_id, naver_secret = get_naver_credentials()
+
 if not api_keys:
     st.error("⚠️ Streamlit Secrets에 'GEMINI_API_KEYS' 또는 'GEMINI_API_KEY'가 설정되지 않았습니다.")
     st.stop()
 
 st.title("🔍 AI 종합 중고매물 감정평가사")
 
-if not HAS_DDGS:
-    st.warning("⚠️ `requirements.txt`에 `duckduckgo-search`가 아직 반영되지 않았습니다. 깃허브 `requirements.txt`에 `duckduckgo-search`를 추가하시면 실시간 웹 시세 수집이 활성화됩니다.")
+if not naver_id or not naver_secret:
+    st.warning("⚠️ Streamlit Secrets에 `NAVER_CLIENT_ID`와 `NAVER_CLIENT_SECRET`을 등록하시면 다나와 신품 최저가 및 중고나라 실거래 시세가 실시간 연동됩니다.")
 
 guide_hist = st.session_state.market_guide_history
 latest_guide = guide_hist[0] if guide_hist else None
 
-# 상단 상태 및 시세 갱신 주기 설정 바
 top_col1, top_col2, top_col3 = st.columns([2.2, 1.3, 1.1])
 with top_col1:
-    updated_label = latest_guide["updated_at"] if latest_guide else "미수집 (우측 버튼 또는 첫 판독 시 수집)"
-    st.markdown(f"**연결된 무료 키: {len(api_keys)}개 순환 중 | 📅 최신 시세 기준: `{updated_label}` (누적 {len(guide_hist)}건)**")
+    naver_badge = "🟢 네이버 API HUB 연동됨" if (naver_id and naver_secret) else "⚪ 네이버 키 미등록"
+    updated_label = latest_guide["updated_at"] if latest_guide else "미수집"
+    st.markdown(f"**무료 키 {len(api_keys)}개 | {naver_badge} | 📅 시세 기준: `{updated_label}` (누적 {len(guide_hist)}건)**")
 
 with top_col2:
     cycle_options = {
@@ -422,20 +499,19 @@ with top_col3:
     manual_refresh_btn = st.button("🔄 지금 시세 갱신", use_container_width=True, disabled=st.session_state.is_analyzing)
 
 if manual_refresh_btn:
-    with st.spinner("실제 웹 거래 시세를 검색해 누적 저장하고 있습니다... (약 5~8초)"):
-        _, success = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=True)
+    with st.spinner("다나와 신품 최저가와 중고나라 실거래 시세를 실측 수집 중입니다... (약 3~5초)"):
+        _, success = ensure_market_guide(api_keys, naver_id, naver_secret, st.session_state.refresh_days, force_refresh=True)
         if success:
-            st.toast("✅ 실제 웹 검색 기반 시세 기준표가 누적 저장되었습니다!")
+            st.toast("✅ 네이버 API HUB 실측 시세 기준표가 누적 저장되었습니다!")
             st.rerun()
         else:
             err_detail = st.session_state.market_guide_error
-            st.error(f"⚠️ 시세 기준표 수집에 실패했습니다. (원인: {err_detail[:150]})")
+            st.error(f"⚠️ 시세 수집 실패: {err_detail}")
 
-# 누적된 모든 시세 기준표 열람 및 백업 박스
 expander_title = (
     f"📈 누적 시세 기준표 히스토리 보기 (총 {len(guide_hist)}건 저장됨 | 최신: {latest_guide['updated_at']})"
     if guide_hist
-    else "📈 누적 시세 기준표 히스토리 보기 (아직 수집 전 - 우측 '지금 시세 갱신'을 눌러주세요)"
+    else "📈 누적 시세 기준표 히스토리 보기 (네이버 API 등록 후 '지금 시세 갱신'을 눌러주세요)"
 )
 with st.expander(expander_title, expanded=False):
     if guide_hist:
@@ -468,9 +544,9 @@ with st.expander(expander_title, expanded=False):
 
         st.markdown(guide_hist[selected_guide_idx]["content"])
     else:
-        st.info("아직 저장된 시세 기준표가 없습니다. 상단 우측의 **[🔄 지금 시세 갱신]** 버튼을 누르거나 매물 판독을 실행하면 날짜별로 계속 누적 저장됩니다.")
+        st.info("아직 저장된 실측 시세 기준표가 없습니다. 네이버 API 키 등록 후 상단 우측의 **[🔄 지금 시세 갱신]** 버튼을 눌러주세요.")
         if st.session_state.market_guide_error:
-            st.caption(f"최근 수집 실패 로그: {st.session_state.market_guide_error}")
+            st.caption(f"최근 상태 메시지: {st.session_state.market_guide_error}")
 
 # -----------------------------------------------------------------------------
 # 3. 레이아웃 분할
@@ -514,7 +590,7 @@ with col1:
     
     btn_col1, btn_col2 = st.columns([2.5, 1.2])
     with btn_col1:
-        btn_label = "⏳ 실제 웹 시세 대조 판독 중..." if st.session_state.is_analyzing else "🚀 AI 시세 판독 시작"
+        btn_label = "⏳ 네이버 실측 시세 대조 판독 중..." if st.session_state.is_analyzing else "🚀 AI 시세 판독 시작"
         st.button(
             btn_label,
             type="primary",
@@ -550,46 +626,44 @@ with col2:
             else:
                 st.markdown("""
                     <div class="analyzing-banner">
-                        🌐 1단계: 매물 모델명 추출 → 2단계: 오늘자 실제 중고 시세 웹 검색 → 3단계: 정밀 감정 중...
+                        🟢 1단계: 매물 핵심 부품 식별 → 2단계: 다나와 신품가·중고나라 실매물 실시간 대조 → 3단계: 정밀 감정 중...
                     </div>
                 """, unsafe_allow_html=True)
 
-                with st.spinner("실제 시장 호가와 스펙을 교차 검증하고 있습니다..."):
+                with st.spinner("실측 시장 데이터와 매물 스펙을 교차 분석하고 있습니다..."):
                     try:
-                        # 1. 주기적 시세 기준표 확인 및 자동 갱신
-                        current_guide, _ = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=False)
+                        current_guide, _ = ensure_market_guide(
+                            api_keys, naver_id, naver_secret, st.session_state.refresh_days, force_refresh=False
+                        )
                         guide_text = current_guide.get("content", "")
-                        guide_date = current_guide.get("updated_at", "기본 기준")
+                        guide_date = current_guide.get("updated_at", "미수집")
 
-                        # 2. 이미지 압축 준비
                         compressed_imgs = []
                         if uploaded_files:
                             total_imgs = len(uploaded_files)
                             for file in uploaded_files:
                                 compressed_imgs.append(optimize_image(file, total_count=total_imgs))
 
-                        # 3. 해당 매물 모델명 핀셋 추출 후 실제 웹 시세 즉시 검색
-                        pinpoint_queries = extract_search_keywords_from_input(
-                            api_keys, st.session_state.seller_input, compressed_imgs
+                        live_naver_data = pinpoint_naver_live_check(
+                            api_keys, naver_id, naver_secret, st.session_state.seller_input, compressed_imgs
                         )
-                        live_pinpoint_data = web_search_snippets(pinpoint_queries, max_results_per_query=4) if pinpoint_queries else ""
 
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
                         
                         base_prompt = f"""
-                        너는 실전 중고 거래 시장(당근마켓·중고나라·번개장터·다나와)의 실제 거래가를 정확히 꿰뚫고 있는 현실적이고 공정한 중고 물품 감정평가사야.
+                        너는 다나와 신품 최저가와 중고나라·번개장터·당근마켓 실거래 호가를 1원 단위까지 정확히 대조해 평가하는 현실적이고 공정한 중고 물품 감정평가사야.
                         사용자의 구매 목적: [{purpose_text}]
                         
-                        [1. 누적 시장 시세 기준표 (수집일시: {guide_date})]
-                        {guide_text if guide_text else "한국 중고 거래 실거래 평균 시세 적용"}
+                        [1. 네이버 API HUB 실측 기반 시세 기준표 (수집일시: {guide_date})]
+                        {guide_text if guide_text else "기준표 미수집 상태 - 아래 실시간 조회 데이터 우선 참조"}
 
-                        [2. 이 매물 모델의 오늘자 실제 웹 검색 시세 데이터]
-                        {live_pinpoint_data if live_pinpoint_data else "상단 기준표 및 현재 한국 개인 간 실거래가 평균 기준 적용"}
+                        [2. 이 매물의 핵심 부품/모델 다나와 신품가 & 중고나라 실매물 조회 결과]
+                        {live_naver_data if live_naver_data else "추가 핀셋 조회 데이터 없음"}
 
-                        [매우 중요한 감정 원칙 - 현실적인 실거래가 반영]
-                        - 절대 업자 매입가나 비현실적인 최저가 기준으로 정상적인 매물을 무조건 '바가지'로 몰아가지 마!
-                        - 실제 당근마켓·중고나라·번개장터에서 개인 간에 정상 거래되는 시세 범위(±5~7% 직거래 호가 여유 포함)를 '적정 중고가'로 산정할 것.
-                        - 조립PC 완본체의 경우 단순 부품 최저가 합산 외에 케이스·쿨러·파워·조립 완성도와 상태 가치를 현실적으로 반영할 것.
+                        [매우 중요한 시세 산정 원칙 - 환각 금지 및 현실적 실거래가 반영]
+                        - 절대 2024년 옛날 부품 가격 기억(예: DDR5/DDR4 16GB가 4~5만 원이라는 식의 낡은 기억)을 사용하지 마! 반드시 위 [네이버 실측 데이터]의 실제 신품 최저가 숫자를 기준으로 계산할 것!
+                        - 업자 매입가가 아닌 **개인 간 실제 거래 성사가(중고나라·번개장터·당근마켓 실거래 평균 ±5~7% 직거래 여유)**를 '적정 중고가'로 산정할 것.
+                        - 조립PC 완본체의 경우 부품별 실거래 가치 외에 케이스·쿨러·파워·조립 완성도 가치를 현실적으로 반영할 것.
                         - 제시가가 적정 실거래가 범위 안에 들어오면 '적정 시세(구매 추천)', 적정가보다 저렴하면 '꿀매물', 적정가 상단보다 10% 이상 높을 때만 '다소 비쌈(네고 권장)'으로 공정하게 판정할 것.
                         
                         [다중 이미지 판독 규칙]
@@ -601,18 +675,18 @@ with col2:
                         if category == "PC / 조립컴퓨터 / 노트북":
                             base_prompt += """
                             [PC 특수 규칙]
-                            - 위 실시간 웹 검색 시세 및 기준표의 CPU·GPU·RAM 시세를 최우선으로 반영할 것.
+                            - 위 네이버 실측 데이터의 CPU·GPU·RAM(현재 16GB 1장당 신품 14만~35만 원대 시세 반영) 가격을 근거로 적정 중고가를 산정할 것.
                             - 개발/다중 작업용 32GB 램 충족 여부, CPU·SSD·파워 구성을 객관적으로 평가할 것.
                             """
                             
                         format_prompt = """
                         [출력 양식 (서로 다른 매물이 여러 개면 매물마다 구분선 --- 을 넣고 아래 양식을 반복 출력할 것)]
                         ### 🏷️ [매물 번호/판매자명] 제품 식별 및 스펙 요약
-                        - (모델명 / 핵심 스펙 / 상태 특이사항 / 신품가 및 부품별 실거래 가치)
+                        - (모델명 / 핵심 스펙 / 상태 특이사항 / 실측 신품가 및 부품별 실거래 가치)
                         
                         ### 💰 실거래 시세 평가
                         - **판매자 제시가:** OOO 원
-                        - **실제 시장 적정 중고가:** OOO 원 ~ OOO 원 (당근·중고나라·번개장터 실거래 기준)
+                        - **실제 시장 적정 중고가:** OOO 원 ~ OOO 원 (다나와 실측 신품가 및 중고 실거래 기준)
                         - **가격 판정:** (꿀매물 / 적정 시세 / 네고 권장 / 고가 매물 중 명확히 표기 및 차액 설명)
                         
                         ### 💡 구매 목적 적합성 및 최종 판독
