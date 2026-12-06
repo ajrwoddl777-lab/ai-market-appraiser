@@ -25,12 +25,12 @@ if "purpose_input" not in st.session_state:
 if "appraisal_history" not in st.session_state:
     st.session_state.appraisal_history = []
 
-if "market_guide_cache" not in st.session_state:
-    st.session_state.market_guide_cache = {
-        "updated_at": "",
-        "content": "",
-        "last_error": ""
-    }
+# 시세 기준표 누적 히스토리 리스트 (최신순 정렬: index 0이 가장 최신)
+if "market_guide_history" not in st.session_state:
+    st.session_state.market_guide_history = []
+
+if "market_guide_error" not in st.session_state:
+    st.session_state.market_guide_error = ""
 
 if "refresh_days" not in st.session_state:
     st.session_state.refresh_days = 3
@@ -58,8 +58,15 @@ if not st.session_state.storage_synced:
             try:
                 raw_guide = urllib.parse.unquote(st.query_params["restore_guide"])
                 restored_guide = json.loads(raw_guide)
-                if isinstance(restored_guide, dict) and restored_guide.get("content"):
-                    st.session_state.market_guide_cache = restored_guide
+                # 구버전 단일 dict 데이터와 신버전 누적 list 데이터 모두 호환 복원
+                if isinstance(restored_guide, list) and restored_guide:
+                    st.session_state.market_guide_history = restored_guide
+                elif isinstance(restored_guide, dict) and restored_guide.get("content"):
+                    st.session_state.market_guide_history = [{
+                        "updated_at": restored_guide.get("updated_at", ""),
+                        "content": restored_guide.get("content", ""),
+                        "mode": "기존 저장본"
+                    }]
             except Exception:
                 pass
         st.query_params.clear()
@@ -69,14 +76,14 @@ if not st.session_state.storage_synced:
         components.html("""
             <script>
             const savedHist = window.parent.localStorage.getItem('ai_market_history_v1');
-            const savedGuide = window.parent.localStorage.getItem('ai_market_guide_v1');
+            const savedGuide = window.parent.localStorage.getItem('ai_market_guide_v2') || window.parent.localStorage.getItem('ai_market_guide_v1');
             const url = new URL(window.parent.location.href);
             let needReload = false;
             if (savedHist && savedHist !== '[]' && !url.searchParams.has('restore_data')) {
                 url.searchParams.set('restore_data', encodeURIComponent(savedHist));
                 needReload = true;
             }
-            if (savedGuide && savedGuide !== '{}' && !url.searchParams.has('restore_guide')) {
+            if (savedGuide && savedGuide !== '[]' && savedGuide !== '{}' && !url.searchParams.has('restore_guide')) {
                 url.searchParams.set('restore_guide', encodeURIComponent(savedGuide));
                 needReload = true;
             }
@@ -87,13 +94,15 @@ if not st.session_state.storage_synced:
         """, height=0, width=0)
 
 def sync_to_local_storage():
-    """보관함 및 최신 시세 기준표 데이터를 브라우저 localStorage에 영구 기록합니다."""
+    """보관함 및 누적 시세 기준표 히스토리를 브라우저 localStorage에 영구 기록합니다."""
+    # 브라우저 용량 보호를 위해 시세 기준표는 최신 30개까지 누적 유지
+    st.session_state.market_guide_history = st.session_state.market_guide_history[:30]
     encoded_hist = urllib.parse.quote(json.dumps(st.session_state.appraisal_history, ensure_ascii=False))
-    encoded_guide = urllib.parse.quote(json.dumps(st.session_state.market_guide_cache, ensure_ascii=False))
+    encoded_guide = urllib.parse.quote(json.dumps(st.session_state.market_guide_history, ensure_ascii=False))
     components.html(f"""
         <script>
         window.parent.localStorage.setItem('ai_market_history_v1', decodeURIComponent("{encoded_hist}"));
-        window.parent.localStorage.setItem('ai_market_guide_v1', decodeURIComponent("{encoded_guide}"));
+        window.parent.localStorage.setItem('ai_market_guide_v2', decodeURIComponent("{encoded_guide}"));
         </script>
     """, height=0, width=0)
 
@@ -171,7 +180,7 @@ def fetch_latest_market_prices(bucket_id, api_keys_tuple):
     return "", last_err_msg
 
 def is_guide_expired(updated_at_str, days_interval):
-    """저장된 시세 기준표가 선택한 갱신 주기(1~7일)를 초과했는지 확인합니다."""
+    """가장 최근 시세 기준표가 선택한 갱신 주기(1~7일)를 초과했는지 확인합니다."""
     if not updated_at_str:
         return True
     try:
@@ -181,27 +190,37 @@ def is_guide_expired(updated_at_str, days_interval):
         return True
 
 def ensure_market_guide(api_keys, days_interval, force_refresh=False):
-    """갱신 주기가 도래했거나 수동 새로고침 요청 시 최신 시세표를 갱신하고 반환합니다."""
-    cache = st.session_state.market_guide_cache
-    if force_refresh or is_guide_expired(cache.get("updated_at", ""), days_interval) or not cache.get("content"):
+    """갱신 주기가 도래했거나 수동 새로고침 요청 시 새 시세표를 생성해 히스토리 맨 앞에 누적 저장합니다."""
+    history = st.session_state.market_guide_history
+    latest_entry = history[0] if history else None
+    latest_date = latest_entry.get("updated_at", "") if latest_entry else ""
+
+    if force_refresh or is_guide_expired(latest_date, days_interval) or not latest_entry:
         if force_refresh:
             bucket_id = f"manual_{int(time.time())}"
+            mode_label = "수동 갱신"
         else:
             bucket_id = f"auto_{days_interval}d_{int(time.time() // (days_interval * 86400))}"
+            mode_label = f"{days_interval}일 주기 자동"
+
         new_content, err_msg = fetch_latest_market_prices(bucket_id, tuple(api_keys))
         if new_content:
             now_formatted = datetime.now().strftime("%Y-%m-%d %H:%M")
-            st.session_state.market_guide_cache = {
+            new_entry = {
                 "updated_at": now_formatted,
                 "content": new_content,
-                "last_error": ""
+                "mode": mode_label
             }
+            # 기존 시세표를 덮어쓰지 않고 맨 앞에 누적 추가
+            st.session_state.market_guide_history.insert(0, new_entry)
+            st.session_state.market_guide_error = ""
             sync_to_local_storage()
-            return st.session_state.market_guide_cache, True
+            return new_entry, True
         else:
-            st.session_state.market_guide_cache["last_error"] = err_msg or "응답 비어 있음"
-            return st.session_state.market_guide_cache, False
-    return cache, True
+            st.session_state.market_guide_error = err_msg or "응답 비어 있음"
+            return (latest_entry or {"updated_at": "", "content": ""}), False
+
+    return latest_entry, True
 
 def optimize_image(uploaded_file, total_count=1):
     """이미지 장수에 맞춰 해상도와 압축률을 조절해 분석 속도를 높이고 타임아웃을 방지합니다."""
@@ -295,11 +314,14 @@ if not api_keys:
 
 st.title("🔍 AI 종합 중고매물 감정평가사")
 
+guide_hist = st.session_state.market_guide_history
+latest_guide = guide_hist[0] if guide_hist else None
+
 # 상단 상태 및 시세 갱신 주기 설정 바
 top_col1, top_col2, top_col3 = st.columns([2.2, 1.3, 1.1])
 with top_col1:
-    updated_label = st.session_state.market_guide_cache.get("updated_at") or "미수집 (우측 버튼 또는 첫 판독 시 수집)"
-    st.markdown(f"**연결된 무료 키: {len(api_keys)}개 순환 중 | 📅 시세 기준: `{updated_label}`**")
+    updated_label = latest_guide["updated_at"] if latest_guide else "미수집 (우측 버튼 또는 첫 판독 시 수집)"
+    st.markdown(f"**연결된 무료 키: {len(api_keys)}개 순환 중 | 📅 최신 시세 기준: `{updated_label}` (누적 {len(guide_hist)}건)**")
 
 with top_col2:
     cycle_options = {
@@ -321,32 +343,55 @@ with top_col3:
     manual_refresh_btn = st.button("🔄 지금 시세 갱신", use_container_width=True, disabled=st.session_state.is_analyzing)
 
 if manual_refresh_btn:
-    with st.spinner("최신 시세 기준표를 생성하고 있습니다... (약 3~5초)"):
+    with st.spinner("최신 시세 기준표를 생성해 누적 저장하고 있습니다... (약 3~5초)"):
         _, success = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=True)
         if success:
-            st.toast("✅ 최신 시세 기준표 업데이트가 완료되었습니다!")
+            st.toast("✅ 새 시세 기준표가 누적 저장되었습니다!")
             st.rerun()
         else:
-            err_detail = st.session_state.market_guide_cache.get("last_error", "")
+            err_detail = st.session_state.market_guide_error
             st.error(f"⚠️ 시세 기준표 수집에 실패했습니다. (원인: {err_detail[:150]})")
 
-# 항상 표시되는 최신 시세 기준표 확인 박스
-guide_content = st.session_state.market_guide_cache.get("content", "")
-guide_updated = st.session_state.market_guide_cache.get("updated_at", "")
-guide_err = st.session_state.market_guide_cache.get("last_error", "")
-
+# 누적된 모든 시세 기준표 열람 및 백업 박스
 expander_title = (
-    f"📈 현재 적용 중인 최신 시세 기준표 보기 (기준일: {guide_updated})"
-    if guide_content
-    else "📈 최신 시세 기준표 보기 (아직 수집 전 - 우측 '지금 시세 갱신'을 눌러주세요)"
+    f"📈 누적 시세 기준표 히스토리 보기 (총 {len(guide_hist)}건 저장됨 | 최신: {latest_guide['updated_at']})"
+    if guide_hist
+    else "📈 누적 시세 기준표 히스토리 보기 (아직 수집 전 - 우측 '지금 시세 갱신'을 눌러주세요)"
 )
 with st.expander(expander_title, expanded=False):
-    if guide_content:
-        st.markdown(guide_content)
+    if guide_hist:
+        g_col1, g_col2, g_col3 = st.columns([2.5, 1, 0.8])
+        with g_col1:
+            guide_labels = [
+                f"#{len(guide_hist)-i} | {item['updated_at']} ({item.get('mode', '갱신')})"
+                for i, item in enumerate(guide_hist)
+            ]
+            selected_guide_idx = st.selectbox(
+                "열람할 기준일 선택",
+                range(len(guide_hist)),
+                format_func=lambda idx: guide_labels[idx],
+                label_visibility="collapsed"
+            )
+        with g_col2:
+            guide_backup_json = json.dumps(guide_hist, ensure_ascii=False, indent=2)
+            st.download_button(
+                label="💾 시세표 백업 (.json)",
+                data=guide_backup_json,
+                file_name=f"market_price_guides_{datetime.now().strftime('%Y%m%d')}.json",
+                mime="application/json",
+                use_container_width=True
+            )
+        with g_col3:
+            if st.button("🗑️ 선택 삭제", use_container_width=True):
+                st.session_state.market_guide_history.pop(selected_guide_idx)
+                sync_to_local_storage()
+                st.rerun()
+
+        st.markdown(guide_hist[selected_guide_idx]["content"])
     else:
-        st.info("아직 생성된 시세 기준표가 없습니다. 상단 우측의 **[🔄 지금 시세 갱신]** 버튼을 누르거나 매물 판독을 실행하면 자동으로 채워집니다.")
-        if guide_err:
-            st.caption(f"최근 수집 실패 로그: {guide_err}")
+        st.info("아직 저장된 시세 기준표가 없습니다. 상단 우측의 **[🔄 지금 시세 갱신]** 버튼을 누르거나 매물 판독을 실행하면 날짜별로 계속 누적 저장됩니다.")
+        if st.session_state.market_guide_error:
+            st.caption(f"최근 수집 실패 로그: {st.session_state.market_guide_error}")
 
 # -----------------------------------------------------------------------------
 # 3. 레이아웃 분할
