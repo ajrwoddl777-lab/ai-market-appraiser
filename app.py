@@ -28,7 +28,8 @@ if "appraisal_history" not in st.session_state:
 if "market_guide_cache" not in st.session_state:
     st.session_state.market_guide_cache = {
         "updated_at": "",
-        "content": ""
+        "content": "",
+        "last_error": ""
     }
 
 if "refresh_days" not in st.session_state:
@@ -39,6 +40,9 @@ if "storage_synced" not in st.session_state:
 
 if "active_key_idx" not in st.session_state:
     st.session_state.active_key_idx = 0
+
+if "is_analyzing" not in st.session_state:
+    st.session_state.is_analyzing = False
 
 if not st.session_state.storage_synced:
     if "restore_data" in st.query_params or "restore_guide" in st.query_params:
@@ -96,6 +100,11 @@ def sync_to_local_storage():
 def reset_all_inputs():
     st.session_state.seller_input = ""
     st.session_state.uploader_key += 1
+    st.session_state.is_analyzing = False
+
+def trigger_analysis():
+    """판독 시작 버튼 클릭 시 중복 클릭 방지 상태를 활성화합니다."""
+    st.session_state.is_analyzing = True
 
 def clean_key(raw_k):
     """키 앞뒤의 공백, 따옴표, 줄바꿈 문자를 깨끗하게 제거합니다."""
@@ -140,6 +149,7 @@ def fetch_latest_market_prices(bucket_id, api_keys_tuple):
     3. 최근 특이 시세 변동 사항(급등 또는 급락한 부품이 있다면 명시)
     """
     total_keys = len(api_keys_tuple)
+    last_err_msg = ""
     for idx in range(total_keys):
         client = genai.Client(api_key=api_keys_tuple[idx])
         try:
@@ -152,13 +162,13 @@ def fetch_latest_market_prices(bucket_id, api_keys_tuple):
                 )
             )
             if response.text and response.text.strip():
-                return response.text.strip()
+                return response.text.strip(), ""
         except Exception as e:
-            err_str = str(e)
-            if any(code in err_str for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
+            last_err_msg = str(e)
+            if any(code in last_err_msg for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
                 time.sleep(1.5)
             continue
-    return ""
+    return "", last_err_msg
 
 def is_guide_expired(updated_at_str, days_interval):
     """저장된 시세 기준표가 선택한 갱신 주기(1~7일)를 초과했는지 확인합니다."""
@@ -174,20 +184,24 @@ def ensure_market_guide(api_keys, days_interval, force_refresh=False):
     """갱신 주기가 도래했거나 수동 새로고침 요청 시 최신 시세표를 갱신하고 반환합니다."""
     cache = st.session_state.market_guide_cache
     if force_refresh or is_guide_expired(cache.get("updated_at", ""), days_interval) or not cache.get("content"):
-        # 주기 버킷 ID 생성 (수동 갱신 시 현재 초 단위 타임스탬프로 새 캐시 생성)
         if force_refresh:
             bucket_id = f"manual_{int(time.time())}"
         else:
             bucket_id = f"auto_{days_interval}d_{int(time.time() // (days_interval * 86400))}"
-        new_content = fetch_latest_market_prices(bucket_id, tuple(api_keys))
+        new_content, err_msg = fetch_latest_market_prices(bucket_id, tuple(api_keys))
         if new_content:
             now_formatted = datetime.now().strftime("%Y-%m-%d %H:%M")
             st.session_state.market_guide_cache = {
                 "updated_at": now_formatted,
-                "content": new_content
+                "content": new_content,
+                "last_error": ""
             }
             sync_to_local_storage()
-    return st.session_state.market_guide_cache
+            return st.session_state.market_guide_cache, True
+        else:
+            st.session_state.market_guide_cache["last_error"] = err_msg or "응답 비어 있음"
+            return st.session_state.market_guide_cache, False
+    return cache, True
 
 def optimize_image(uploaded_file, total_count=1):
     """이미지 장수에 맞춰 해상도와 압축률을 조절해 분석 속도를 높이고 타임아웃을 방지합니다."""
@@ -244,6 +258,16 @@ st.markdown("""
         color: #111827 !important;
         font-size: 16px !important;
     }
+    .analyzing-banner {
+        background-color: #EFF6FF;
+        border: 2px solid #2563EB;
+        border-radius: 10px;
+        padding: 16px 20px;
+        color: #1E3A8A;
+        font-size: 16px;
+        font-weight: 700;
+        margin-bottom: 14px;
+    }
     </style>
 """, unsafe_allow_html=True)
 
@@ -274,7 +298,7 @@ st.title("🔍 AI 종합 중고매물 감정평가사")
 # 상단 상태 및 시세 갱신 주기 설정 바
 top_col1, top_col2, top_col3 = st.columns([2.2, 1.3, 1.1])
 with top_col1:
-    updated_label = st.session_state.market_guide_cache.get("updated_at") or "첫 판독 시 자동 수집"
+    updated_label = st.session_state.market_guide_cache.get("updated_at") or "미수집 (우측 버튼 또는 첫 판독 시 수집)"
     st.markdown(f"**연결된 무료 키: {len(api_keys)}개 순환 중 | 📅 시세 기준: `{updated_label}`**")
 
 with top_col2:
@@ -294,16 +318,35 @@ with top_col2:
     st.session_state.refresh_days = cycle_options[selected_cycle_label]
 
 with top_col3:
-    manual_refresh_btn = st.button("🔄 지금 시세 갱신", use_container_width=True)
+    manual_refresh_btn = st.button("🔄 지금 시세 갱신", use_container_width=True, disabled=st.session_state.is_analyzing)
 
 if manual_refresh_btn:
     with st.spinner("오늘자 최신 시세표를 웹에서 새로 수집하고 있습니다... (약 5~10초)"):
-        ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=True)
-        st.rerun()
+        _, success = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=True)
+        if success:
+            st.toast("✅ 최신 시세 기준표 업데이트가 완료되었습니다!")
+            st.rerun()
+        else:
+            err_detail = st.session_state.market_guide_cache.get("last_error", "")
+            st.error(f"⚠️ 시세 기준표 수집에 실패했습니다. (원인: {err_detail[:150]})")
 
-if st.session_state.market_guide_cache.get("content"):
-    with st.expander(f"📈 현재 적용 중인 최신 시세 기준표 보기 (기준일: {st.session_state.market_guide_cache['updated_at']})", expanded=False):
-        st.markdown(st.session_state.market_guide_cache["content"])
+# 항상 표시되는 최신 시세 기준표 확인 박스
+guide_content = st.session_state.market_guide_cache.get("content", "")
+guide_updated = st.session_state.market_guide_cache.get("updated_at", "")
+guide_err = st.session_state.market_guide_cache.get("last_error", "")
+
+expander_title = (
+    f"📈 현재 적용 중인 최신 시세 기준표 보기 (기준일: {guide_updated})"
+    if guide_content
+    else "📈 최신 시세 기준표 보기 (아직 수집 전 - 클릭해서 안내 확인)"
+)
+with st.expander(expander_title, expanded=False):
+    if guide_content:
+        st.markdown(guide_content)
+    else:
+        st.info("아직 웹에서 수집된 시세 기준표가 없습니다. 상단 우측의 **[🔄 지금 시세 갱신]** 버튼을 누르거나 매물 판독을 실행하면 자동으로 채워집니다.")
+        if guide_err:
+            st.caption(f"최근 수집 실패 로그: {guide_err}")
 
 # -----------------------------------------------------------------------------
 # 3. 레이아웃 분할
@@ -347,25 +390,50 @@ with col1:
     
     btn_col1, btn_col2 = st.columns([2.5, 1.2])
     with btn_col1:
-        analyze_btn = st.button("🚀 AI 시세 판독 시작", type="primary", use_container_width=True)
+        btn_label = "⏳ AI 정밀 판독 중... (잠시만 기다려주세요)" if st.session_state.is_analyzing else "🚀 AI 시세 판독 시작"
+        st.button(
+            btn_label,
+            type="primary",
+            use_container_width=True,
+            disabled=st.session_state.is_analyzing,
+            on_click=trigger_analysis
+        )
     with btn_col2:
         st.button("🗑️ 전체 리셋", on_click=reset_all_inputs, use_container_width=True)
 
 with col2:
+    # 자동 스크롤 도착 지점 앵커
+    st.markdown('<div id="result-scroll-anchor"></div>', unsafe_allow_html=True)
+
     tab_result, tab_history = st.tabs([
         "📊 AI 판독 결과 보고서",
         f"🗂️ 판독 기록 보관함 ({len(st.session_state.appraisal_history)})"
     ])
     
     with tab_result:
-        if analyze_btn:
+        if st.session_state.is_analyzing:
+            components.html("""
+                <script>
+                const anchor = window.parent.document.getElementById('result-scroll-anchor');
+                if (anchor) {
+                    anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }
+                </script>
+            """, height=0, width=0)
+
             if not uploaded_files and not st.session_state.seller_input.strip():
+                st.session_state.is_analyzing = False
                 st.warning("⚠️ 사진을 업로드하거나 텍스트를 입력해 주세요. (둘 중 하나는 필수입니다)")
             else:
-                with st.spinner("AI가 최신 시세 기준표를 반영해 매물을 분석 중입니다..."):
+                st.markdown("""
+                    <div class="analyzing-banner">
+                        🔍 AI가 업로드된 매물 정보와 최신 시세를 대조하며 정밀 감정 중입니다... (약 5~10초 소요)
+                    </div>
+                """, unsafe_allow_html=True)
+
+                with st.spinner("매물 스펙 추출 및 적정 시세 계산 진행 중..."):
                     try:
-                        # 선택한 주기(1~7일)가 지났으면 1회 자동 갱신, 안 지났으면 저장된 시세표 즉시 사용
-                        current_guide = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=False)
+                        current_guide, _ = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=False)
                         guide_text = current_guide.get("content", "")
                         guide_date = current_guide.get("updated_at", "기본 기준")
 
@@ -435,7 +503,6 @@ with col2:
                             for file in uploaded_files:
                                 content_to_send.append(optimize_image(file, total_count=total_imgs))
                         
-                        # 다중 무료 키 자동 순환 + 503/504 재시도 + 고속 응답
                         raw_text = ""
                         last_err = None
                         total_keys = len(api_keys)
@@ -472,9 +539,6 @@ with col2:
                         if raw_text and raw_text.strip():
                             report_text, summary_list = extract_summary_list(raw_text)
                             
-                            with st.container(border=True):
-                                st.markdown(report_text)
-                            
                             now_str = datetime.now().strftime("%m/%d %H:%M")
                             if summary_list:
                                 split_sections = re.split(r'\n---+\n', report_text.strip())
@@ -505,13 +569,23 @@ with col2:
                                     }
                                 })
                             sync_to_local_storage()
+                            st.session_state.is_analyzing = False
+                            st.rerun()
                         else:
+                            st.session_state.is_analyzing = False
                             st.warning("⚠️ AI 응답이 비어 있습니다. 다시 한 번 판독 시작을 눌러주세요.")
                             
                     except Exception as e:
+                        st.session_state.is_analyzing = False
                         st.error(f"판독 중 오류가 발생했습니다: {str(e)}")
         else:
-            st.info("좌측에 스크린샷을 올리거나 텍스트를 붙여넣은 뒤 판독 시작 버튼을 눌러주세요.")
+            if st.session_state.appraisal_history:
+                latest_item = st.session_state.appraisal_history[0]
+                st.caption(f"🕒 최근 판독 완료 ({latest_item['time']} | {latest_item['category']})")
+                with st.container(border=True):
+                    st.markdown(latest_item["report"])
+            else:
+                st.info("좌측에 스크린샷을 올리거나 텍스트를 붙여넣은 뒤 판독 시작 버튼을 눌러주세요.")
 
     with tab_history:
         if not st.session_state.appraisal_history:
