@@ -132,21 +132,22 @@ def get_api_key_list():
 
 @st.cache_data(ttl=604800, show_spinner=False)
 def fetch_latest_market_prices(bucket_id, api_keys_tuple):
-    """구글 실시간 검색(Google Search Grounding)을 1회만 호출해 최신 시세 기준표를 생성·캐싱합니다."""
+    """무료 티어 쿼터 차단을 피하기 위해 표준 생성 모드로 핵심 시세 기준표를 생성·캐싱합니다."""
     today_str = datetime.now().strftime("%Y년 %m월 %d일")
-    search_prompt = f"""
-    오늘은 {today_str}이야. 한국 다나와, 중고나라, 번개장터, 당근마켓의 최신 거래 시세를 웹 검색으로 확인해서
-    중고 감정 평가 시 참고할 핵심 시세 기준표를 간결하게 요약해 줘. (전체 1,200자 이내 개조식)
+    guide_prompt = f"""
+    기준일: {today_str}
+    한국 다나와, 중고나라, 번개장터, 당근마켓의 최신 중고 거래 시세를 바탕으로
+    중고 감정 평가 시 참고할 핵심 시세 기준표를 깔끔한 개조식 표/리스트로 정리해 줘. (전체 1,200자 이내)
 
     [필수 포함 항목]
-    1. PC 주요 부품(신품 최저가 및 현재 중고 평균 시세):
-       - CPU: 라이젠 5600 / 5600X / 5700X3D / 7500F / 7800X3D, 인텔 i5-12400F / 13400F / 14400F
+    1. PC 주요 부품 (신품 최저가 및 현재 적정 중고 거래 시세):
+       - CPU: 라이젠 5600 / 5600G / 5600X / 5700X3D / 7500F / 7800X3D, 인텔 i5-12400F / 13400F / 14400F
        - 그래픽카드: RTX 3060 / 3060Ti / 3070 / 3080 / 4060 / 4060Ti / 4070 / 4070 SUPER / RX 6600 / 7600
-       - 메모리(RAM): DDR4 16GB(1장) 신품/중고 시세 및 32GB(16GBx2) 기준가, DDR5 16GB/32GB 시세
-       - SSD/파워/조립 완본체 평균 감가율
+       - 메모리(RAM): DDR4 16GB(1장) 신품 약 6.5만 원 기준 중고 시세 및 32GB(16GBx2) 기준가, DDR5 16GB/32GB 시세
+       - SSD / 파워 / 조립 완본체 평균 감가율
     2. 스마트폰·태블릿 주요 인기 모델 중고 시세:
        - 갤럭시 S23 / S24 / S25 울트라 시리즈, 갤럭시 탭 S9 / S10 시리즈, 아이폰 14 / 15 / 16 프로 시리즈
-    3. 최근 특이 시세 변동 사항(급등 또는 급락한 부품이 있다면 명시)
+    3. 중고 매물 감가 및 바가지 판별 핵심 기준 3줄 요약
     """
     total_keys = len(api_keys_tuple)
     last_err_msg = ""
@@ -155,9 +156,8 @@ def fetch_latest_market_prices(bucket_id, api_keys_tuple):
         try:
             response = client.models.generate_content(
                 model='gemini-3.8-flash',
-                contents=search_prompt,
+                contents=guide_prompt,
                 config=types.GenerateContentConfig(
-                    tools=[{"google_search": {}}],
                     thinking_config=types.ThinkingConfig(thinking_budget=0)
                 )
             )
@@ -321,7 +321,7 @@ with top_col3:
     manual_refresh_btn = st.button("🔄 지금 시세 갱신", use_container_width=True, disabled=st.session_state.is_analyzing)
 
 if manual_refresh_btn:
-    with st.spinner("오늘자 최신 시세표를 웹에서 새로 수집하고 있습니다... (약 5~10초)"):
+    with st.spinner("최신 시세 기준표를 생성하고 있습니다... (약 3~5초)"):
         _, success = ensure_market_guide(api_keys, st.session_state.refresh_days, force_refresh=True)
         if success:
             st.toast("✅ 최신 시세 기준표 업데이트가 완료되었습니다!")
@@ -338,13 +338,13 @@ guide_err = st.session_state.market_guide_cache.get("last_error", "")
 expander_title = (
     f"📈 현재 적용 중인 최신 시세 기준표 보기 (기준일: {guide_updated})"
     if guide_content
-    else "📈 최신 시세 기준표 보기 (아직 수집 전 - 클릭해서 안내 확인)"
+    else "📈 최신 시세 기준표 보기 (아직 수집 전 - 우측 '지금 시세 갱신'을 눌러주세요)"
 )
 with st.expander(expander_title, expanded=False):
     if guide_content:
         st.markdown(guide_content)
     else:
-        st.info("아직 웹에서 수집된 시세 기준표가 없습니다. 상단 우측의 **[🔄 지금 시세 갱신]** 버튼을 누르거나 매물 판독을 실행하면 자동으로 채워집니다.")
+        st.info("아직 생성된 시세 기준표가 없습니다. 상단 우측의 **[🔄 지금 시세 갱신]** 버튼을 누르거나 매물 판독을 실행하면 자동으로 채워집니다.")
         if guide_err:
             st.caption(f"최근 수집 실패 로그: {guide_err}")
 
