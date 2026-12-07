@@ -274,7 +274,7 @@ def call_gemini_with_rotation(api_keys, contents, max_output_tokens=2200):
         client = genai.Client(api_key=api_keys[current_idx])
         try:
             response = client.models.generate_content(
-                model='gemini-2.5-flash',
+                model='gemini-3.5-flash',
                 contents=contents,
                 config=types.GenerateContentConfig(
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
