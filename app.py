@@ -4,6 +4,7 @@ from google import genai
 from google.genai import types
 from PIL import Image
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
 import json
 import re
@@ -144,10 +145,10 @@ def strip_html(text):
     return re.sub(r'<[^>]+>', '', str(text)).replace("&quot;", '"').replace("&amp;", "&").strip()
 
 # -----------------------------------------------------------------------------
-# NAVER API HUB 공식 게이트웨이 (naverapihub.apigw.ntruss.com/search/v1/{endpoint})
+# NAVER API HUB 병렬 고속 조회 엔진 (naverapihub.apigw.ntruss.com/search/v1/{endpoint})
 # -----------------------------------------------------------------------------
-def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=None):
-    """NAVER API HUB 공식 규격(GET https://naverapihub.apigw.ntruss.com/search/v1/{endpoint})으로 호출합니다."""
+def call_naver_api(endpoint, query, client_id, client_secret, display=4, sort=None):
+    """NAVER API HUB 공식 규격(GET https://naverapihub.apigw.ntruss.com/search/v1/{endpoint})으로 고속 호출합니다."""
     if not client_id or not client_secret:
         return [], "키 미설정"
     enc_q = urllib.parse.quote(query)
@@ -160,7 +161,7 @@ def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=No
     req.add_header("X-NCP-APIGW-API-KEY", client_secret)
 
     try:
-        with urllib.request.urlopen(req, timeout=6) as res:
+        with urllib.request.urlopen(req, timeout=2.5) as res:
             data = json.loads(res.read().decode("utf-8"))
             return data.get("items", []), ""
     except urllib.error.HTTPError as he:
@@ -173,7 +174,7 @@ def call_naver_api(endpoint, query, client_id, client_secret, display=5, sort=No
     except Exception as e:
         return [], str(e)
 
-def query_naver_web_prices(query, client_id, client_secret, display=4):
+def query_naver_web_prices(query, client_id, client_secret, display=3):
     """웹문서(webkr) API에서 다나와·네이버 가격비교·컴퓨존 실제 신품 최저가 스니펫을 조회합니다."""
     items, err = call_naver_api("webkr", query, client_id, client_secret, display=display)
     results = []
@@ -184,7 +185,7 @@ def query_naver_web_prices(query, client_id, client_secret, display=4):
             results.append(f"[웹/다나와] {title} — {desc[:110]}")
     return results, err
 
-def query_naver_cafe_used(query, client_id, client_secret, display=4):
+def query_naver_cafe_used(query, client_id, client_secret, display=3):
     """카페글(cafearticle) API에서 중고나라 등 실제 개인 간 중고 판매 게시글 가격 스니펫을 조회합니다."""
     items, err = call_naver_api("cafearticle", query, client_id, client_secret, display=display, sort="date")
     results = []
@@ -196,7 +197,7 @@ def query_naver_cafe_used(query, client_id, client_secret, display=4):
     return results, err
 
 def collect_verified_naver_market_data(client_id, client_secret):
-    """주요 PC 부품 및 모바일 기기의 다나와 웹 신품가와 중고나라 실거래 시세를 일괄 수집합니다."""
+    """주요 PC 부품 및 모바일 기기의 다나와 웹 신품가와 중고나라 실거래 시세를 병렬로 1~2초 만에 일괄 수집합니다."""
     if not client_id or not client_secret:
         return "", "네이버 API 키가 등록되지 않았습니다."
 
@@ -219,24 +220,42 @@ def collect_verified_naver_market_data(client_id, client_secret):
         "중고나라 갤럭시탭 S9 울트라 판매"
     ]
 
-    lines = ["### [1] 다나와·웹문서 실제 신품 최저가 검색 데이터"]
-    success_count = 0
+    web_results_map = {}
+    cafe_results_map = {}
     last_err = ""
 
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        future_map = {}
+        for wq in web_targets:
+            fut = executor.submit(query_naver_web_prices, wq, client_id, client_secret, 2)
+            future_map[fut] = ("web", wq)
+        for cq in cafe_targets:
+            fut = executor.submit(query_naver_cafe_used, cq, client_id, client_secret, 3)
+            future_map[fut] = ("cafe", cq)
+
+        for fut in as_completed(future_map):
+            kind, q_str = future_map[fut]
+            try:
+                items, err = fut.result()
+                if err:
+                    last_err = err
+                if kind == "web":
+                    web_results_map[q_str] = items
+                else:
+                    cafe_results_map[q_str] = items
+            except Exception as ex:
+                last_err = str(ex)
+
+    lines = ["### [1] 다나와·웹문서 실제 신품 최저가 검색 데이터"]
+    success_count = 0
     for wq in web_targets:
-        w_items, err = query_naver_web_prices(wq, client_id, client_secret, display=2)
-        if err:
-            last_err = err
-        for wi in w_items:
+        for wi in web_results_map.get(wq, []):
             success_count += 1
             lines.append(f"- {wi}")
 
     lines.append("\n### [2] 네이버 카페(중고나라 등) 최신 실거래 매물 호가 데이터")
     for cq in cafe_targets:
-        c_items, err = query_naver_cafe_used(cq, client_id, client_secret, display=3)
-        if err:
-            last_err = err
-        for ci in c_items:
+        for ci in cafe_results_map.get(cq, []):
             success_count += 1
             lines.append(f"- {ci}")
 
@@ -244,7 +263,7 @@ def collect_verified_naver_market_data(client_id, client_secret):
         return "", f"네이버 API 호출 결과가 없습니다. (상세 오류: {last_err})"
     return "\n".join(lines), ""
 
-def call_gemini_with_rotation(api_keys, contents):
+def call_gemini_with_rotation(api_keys, contents, max_output_tokens=2200):
     raw_text = ""
     last_err = None
     total_keys = len(api_keys)
@@ -258,7 +277,8 @@ def call_gemini_with_rotation(api_keys, contents):
                 model='gemini-3.8-flash',
                 contents=contents,
                 config=types.GenerateContentConfig(
-                    thinking_config=types.ThinkingConfig(thinking_budget=0)
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    max_output_tokens=max_output_tokens
                 )
             )
             raw_text = response.text
@@ -270,7 +290,7 @@ def call_gemini_with_rotation(api_keys, contents):
             if any(code in err_str for code in ["429", "Quota", "quota", "400", "401", "API_KEY_INVALID"]):
                 continue
             elif any(code in err_str for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
-                time.sleep(1.5)
+                time.sleep(0.8)
                 continue
             else:
                 return "", err_str
@@ -297,7 +317,7 @@ def fetch_latest_market_prices(bucket_id, api_keys_tuple, naver_id, naver_secret
     - 절대 과거 옛날 가격(예: DDR5 16GB가 4~5만 원이라는 식의 옛날 기억)을 지어내지 말 것!
     - 위 실측 데이터에 나온 신품 최저가를 먼저 정확히 표기하고, 그 신품가 대비 적정 중고 실거래가 범위(신품가의 65%~80% 수준 및 중고나라 실매물 호가 반영)를 깔끔하게 정리해 줘. (전체 1,400자 이내)
     """
-    text, err = call_gemini_with_rotation(list(api_keys_tuple), [guide_prompt])
+    text, err = call_gemini_with_rotation(list(api_keys_tuple), [guide_prompt], max_output_tokens=1500)
     if text and text.strip():
         return f"**[🟢 네이버 API HUB(다나와·중고나라) 실측 반영 완료]**\n\n{text.strip()}", ""
     return "", err
@@ -342,59 +362,79 @@ def ensure_market_guide(api_keys, naver_id, naver_secret, days_interval, force_r
 
     return latest_entry, True
 
-def pinpoint_naver_live_check(api_keys, naver_id, naver_secret, seller_text, compressed_images):
-    """개별 매물 판독 시, 매물의 정확한 모델명을 뽑아 다나와 웹 신품가 + 중고나라 실매물 호가를 즉시 조회합니다."""
+def pinpoint_naver_live_check(api_keys, naver_id, naver_secret, seller_text, tiny_images):
+    """경량 이미지로 제품명만 1초 만에 뽑아 다나와·중고나라 API 5건을 병렬 동시 조회합니다."""
     if not naver_id or not naver_secret:
         return ""
 
     extract_prompt = """
-    첨부된 매물 이미지와 판매글 텍스트에서 핵심 제품/부품명(최대 3개)을 추출해 아래 JSON 형식으로만 답해 줘.
-    예시:
-    {
-      "web_queries": ["다나와 라이젠 5 5600G 최저가", "다나와 지포스 RTX 3070", "다나와 삼성전자 DDR4-3200 16GB 최저가"],
-      "used_queries": ["중고나라 5600G 3070 본체", "중고나라 RTX 3070"]
-    }
-    다른 말은 일절 쓰지 말고 JSON만 출력할 것.
+    매물 이미지와 판매글에서 핵심 제품/부품명(최대 3개)만 추출해 JSON으로 답해 줘.
+    {"web_queries": ["다나와 모델명1 최저가", "다나와 모델명2 최저가"], "used_queries": ["중고나라 모델명1", "중고나라 모델명2"]}
+    JSON만 출력할 것.
     """
     if seller_text:
-        extract_prompt += f"\n[판매글]\n{seller_text}"
+        extract_prompt += f"\n[판매글]\n{seller_text[:500]}"
 
-    raw, _ = call_gemini_with_rotation(api_keys, [extract_prompt] + compressed_images)
+    raw, _ = call_gemini_with_rotation(api_keys, [extract_prompt] + tiny_images, max_output_tokens=250)
     web_qs, used_qs = [], []
     try:
         match = re.search(r"\{.*?\}", raw, re.DOTALL)
         if match:
             parsed = json.loads(match.group(0))
-            web_qs = parsed.get("web_queries", [])[:3]
-            used_qs = parsed.get("used_queries", [])[:2]
+            web_qs = [str(x) for x in parsed.get("web_queries", [])[:3] if x]
+            used_qs = [str(x) for x in parsed.get("used_queries", [])[:2] if x]
     except Exception:
         pass
 
-    live_lines = []
-    for wq in web_qs:
-        w_items, _ = query_naver_web_prices(str(wq), naver_id, naver_secret, display=2)
-        for wi in w_items:
-            live_lines.append(f"- {wi}")
+    if not web_qs and not used_qs:
+        return ""
 
-    for uq in used_qs:
-        c_items, _ = query_naver_cafe_used(str(uq), naver_id, naver_secret, display=3)
-        for ci in c_items:
-            live_lines.append(f"- [중고나라 실매물] {ci}")
+    live_lines = []
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {}
+        for wq in web_qs:
+            futures[executor.submit(query_naver_web_prices, wq, naver_id, naver_secret, 2)] = "web"
+        for uq in used_qs:
+            futures[executor.submit(query_naver_cafe_used, uq, naver_id, naver_secret, 3)] = "used"
+
+        for fut in as_completed(futures):
+            kind = futures[fut]
+            try:
+                items, _ = fut.result()
+                for it in items:
+                    if kind == "web":
+                        live_lines.append(f"- {it}")
+                    else:
+                        live_lines.append(f"- [중고나라 실매물] {it}")
+            except Exception:
+                pass
 
     return "\n".join(live_lines)
 
-def optimize_image(uploaded_file, total_count=1):
-    max_size = 800 if total_count == 1 else 550
-    quality = 80 if total_count == 1 else 72
-    
+def optimize_image_pair(uploaded_file, total_count=1):
+    """최종 판독용 고화질 압축본과 키워드 추출용 초경량 썸네일을 한 번에 생성합니다."""
+    max_size = 760 if total_count == 1 else 520
+    quality = 78 if total_count == 1 else 70
+
     img = Image.open(uploaded_file)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
-    img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=quality, optimize=True)
-    buf.seek(0)
-    return Image.open(buf)
+
+    # 1. 최종 정밀 판독용 이미지
+    full_img = img.copy()
+    full_img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    buf_full = io.BytesIO()
+    full_img.save(buf_full, format="JPEG", quality=quality, optimize=True)
+    buf_full.seek(0)
+
+    # 2. 1단계 키워드 추출용 초경량 이미지 (토큰·전송속도 80% 절감)
+    tiny_img = img.copy()
+    tiny_img.thumbnail((340, 340), Image.Resampling.BILINEAR)
+    buf_tiny = io.BytesIO()
+    tiny_img.save(buf_tiny, format="JPEG", quality=60)
+    buf_tiny.seek(0)
+
+    return Image.open(buf_full), Image.open(buf_tiny)
 
 def extract_summary_list(raw_text):
     pattern = r"```json\s*(\[.*?\]|\{.*?\})\s*```"
@@ -435,16 +475,6 @@ st.markdown("""
         background-color: #FFFFFF !important;
         color: #111827 !important;
         font-size: 16px !important;
-    }
-    .analyzing-banner {
-        background-color: #EFF6FF;
-        border: 2px solid #2563EB;
-        border-radius: 10px;
-        padding: 16px 20px;
-        color: #1E3A8A;
-        font-size: 16px;
-        font-weight: 700;
-        margin-bottom: 14px;
     }
     </style>
 """, unsafe_allow_html=True)
@@ -507,7 +537,7 @@ with top_col3:
     manual_refresh_btn = st.button("🔄 지금 시세 갱신", use_container_width=True, disabled=st.session_state.is_analyzing)
 
 if manual_refresh_btn:
-    with st.spinner("다나와 신품 최저가와 중고나라 실거래 시세를 실측 수집 중입니다... (약 3~5초)"):
+    with st.spinner("다나와 신품 최저가와 중고나라 실거래 시세를 병렬 수집 중입니다... (약 2~3초)"):
         _, success = ensure_market_guide(api_keys, naver_id, naver_secret, st.session_state.refresh_days, force_refresh=True)
         if success:
             st.toast("✅ 네이버 API HUB 실측 시세 기준표가 누적 저장되었습니다!")
@@ -519,7 +549,7 @@ if manual_refresh_btn:
 expander_title = (
     f"📈 누적 시세 기준표 히스토리 보기 (총 {len(guide_hist)}건 저장됨 | 최신: {latest_guide['updated_at']})"
     if guide_hist
-    else "📈 누적 시세 기준표 히스토리 보기 (네이버 API 등록 후 '지금 시세 갱신'을 눌러주세요)"
+    else "📈 누적 시세 기준표 히스토리 보기 (선택 사항 — 필요 시 우측 '지금 시세 갱신' 클릭)"
 )
 with st.expander(expander_title, expanded=False):
     if guide_hist:
@@ -552,7 +582,7 @@ with st.expander(expander_title, expanded=False):
 
         st.markdown(guide_hist[selected_guide_idx]["content"])
     else:
-        st.info("아직 저장된 실측 시세 기준표가 없습니다. 네이버 API 키 등록 후 상단 우측의 **[🔄 지금 시세 갱신]** 버튼을 눌러주세요.")
+        st.info("기준표가 없어도 매물 판독 시 해당 매물의 다나와·중고나라 실거래가를 즉시 조회해 정확하게 감정합니다.")
         if st.session_state.market_guide_error:
             st.caption(f"최근 상태 메시지: {st.session_state.market_guide_error}")
 
@@ -598,7 +628,7 @@ with col1:
     
     btn_col1, btn_col2 = st.columns([2.5, 1.2])
     with btn_col1:
-        btn_label = "⏳ 네이버 실측 시세 대조 판독 중..." if st.session_state.is_analyzing else "🚀 AI 시세 판독 시작"
+        btn_label = "⏳ 고속 시세 대조 판독 중..." if st.session_state.is_analyzing else "🚀 AI 시세 판독 시작"
         st.button(
             btn_label,
             type="primary",
@@ -632,40 +662,40 @@ with col2:
                 st.session_state.is_analyzing = False
                 st.warning("⚠️ 사진을 업로드하거나 텍스트를 입력해 주세요. (둘 중 하나는 필수입니다)")
             else:
-                st.markdown("""
-                    <div class="analyzing-banner">
-                        🟢 1단계: 매물 핵심 부품 식별 → 2단계: 다나와 신품가·중고나라 실매물 실시간 대조 → 3단계: 정밀 감정 중...
-                    </div>
-                """, unsafe_allow_html=True)
-
-                with st.spinner("실측 시장 데이터와 매물 스펙을 교차 분석하고 있습니다..."):
+                t_start = time.time()
+                with st.status("⚡ 고속 실거래 시세 판독 진행 중...", expanded=True) as status_box:
                     try:
-                        current_guide, _ = ensure_market_guide(
-                            api_keys, naver_id, naver_secret, st.session_state.refresh_days, force_refresh=False
-                        )
-                        guide_text = current_guide.get("content", "")
-                        guide_date = current_guide.get("updated_at", "미수집")
+                        # 이미 저장된 기준표가 있으면 0초 즉시 사용 (5분 블로킹 제거)
+                        latest_saved = st.session_state.market_guide_history[0] if st.session_state.market_guide_history else None
+                        guide_text = latest_saved.get("content", "") if latest_saved else ""
+                        guide_date = latest_saved.get("updated_at", "미수집") if latest_saved else "실시간 핀셋 조회 모드"
 
+                        st.write("1️⃣ 이미지 최적화 및 경량 썸네일 변환 중...")
                         compressed_imgs = []
+                        tiny_imgs = []
                         if uploaded_files:
                             total_imgs = len(uploaded_files)
                             for file in uploaded_files:
-                                compressed_imgs.append(optimize_image(file, total_count=total_imgs))
+                                f_img, t_img = optimize_image_pair(file, total_count=total_imgs)
+                                compressed_imgs.append(f_img)
+                                tiny_imgs.append(t_img)
 
+                        st.write("2️⃣ 매물 핵심 모델 추출 및 다나와·중고나라 병렬 동시 조회 중...")
                         live_naver_data = pinpoint_naver_live_check(
-                            api_keys, naver_id, naver_secret, st.session_state.seller_input, compressed_imgs
+                            api_keys, naver_id, naver_secret, st.session_state.seller_input, tiny_imgs
                         )
 
+                        st.write("3️⃣ 실측 데이터 기반 정밀 감정 보고서 작성 중...")
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
                         
                         base_prompt = f"""
                         너는 다나와 신품 최저가와 중고나라·번개장터·당근마켓 실거래 호가를 1원 단위까지 정확히 대조해 평가하는 현실적이고 공정한 중고 물품 감정평가사야.
                         사용자의 구매 목적: [{purpose_text}]
                         
-                        [1. 네이버 API HUB 실측 기반 시세 기준표 (수집일시: {guide_date})]
-                        {guide_text if guide_text else "기준표 미수집 상태 - 아래 실시간 조회 데이터 우선 참조"}
+                        [1. 기존 시세 기준표 (수집일시: {guide_date})]
+                        {guide_text if guide_text else "없음 (아래 실시간 조회 데이터 기준)"}
 
-                        [2. 이 매물의 핵심 부품/모델 다나와 신품가 & 중고나라 실매물 조회 결과]
+                        [2. 이 매물의 핵심 부품/모델 다나와 신품가 & 중고나라 실매물 실시간 조회 결과]
                         {live_naver_data if live_naver_data else "추가 핀셋 조회 데이터 없음"}
 
                         [매우 중요한 시세 산정 원칙 - 환각 금지 및 현실적 실거래가 반영]
@@ -726,13 +756,14 @@ with col2:
                             final_prompt += f"\n\n[판매글 텍스트]\n{st.session_state.seller_input}"
                         
                         content_to_send = [final_prompt] + compressed_imgs
-                        raw_text, err_msg = call_gemini_with_rotation(api_keys, content_to_send)
+                        raw_text, err_msg = call_gemini_with_rotation(api_keys, content_to_send, max_output_tokens=2200)
                         
                         if not raw_text:
                             raise Exception(f"등록된 {len(api_keys)}개의 API 키를 모두 시도했으나 실패했습니다. ({err_msg})")
                         
                         if raw_text and raw_text.strip():
                             report_text, summary_list = extract_summary_list(raw_text)
+                            elapsed_sec = round(time.time() - t_start, 1)
                             
                             now_str = datetime.now().strftime("%m/%d %H:%M")
                             if summary_list:
@@ -741,7 +772,7 @@ with col2:
                                     orig_idx = len(summary_list) - 1 - idx
                                     sec_report = split_sections[orig_idx] if len(split_sections) == len(summary_list) else report_text
                                     st.session_state.appraisal_history.insert(0, {
-                                        "time": now_str,
+                                        "time": f"{now_str} ({elapsed_sec}초)",
                                         "category": category,
                                         "title": s_item.get("item_name", f"매물 {orig_idx+1}"),
                                         "report": sec_report,
@@ -750,7 +781,7 @@ with col2:
                             else:
                                 fallback_title = st.session_state.seller_input.strip().splitlines()[0][:35] if st.session_state.seller_input.strip() else (uploaded_files[0].name if uploaded_files else "매물")
                                 st.session_state.appraisal_history.insert(0, {
-                                    "time": now_str,
+                                    "time": f"{now_str} ({elapsed_sec}초)",
                                     "category": category,
                                     "title": fallback_title,
                                     "report": report_text,
@@ -763,15 +794,18 @@ with col2:
                                         "one_line": "상세 보고서 참조"
                                     }
                                 })
+                            status_box.update(label=f"✅ 판독 완료! (총 {elapsed_sec}초 소요)", state="complete")
                             sync_to_local_storage()
                             st.session_state.is_analyzing = False
                             st.rerun()
                         else:
                             st.session_state.is_analyzing = False
+                            status_box.update(label="⚠️ 응답 비어 있음", state="error")
                             st.warning("⚠️ AI 응답이 비어 있습니다. 다시 한 번 판독 시작을 눌러주세요.")
                             
                     except Exception as e:
                         st.session_state.is_analyzing = False
+                        status_box.update(label="❌ 판독 오류", state="error")
                         st.error(f"판독 중 오류가 발생했습니다: {str(e)}")
         else:
             if st.session_state.appraisal_history:
