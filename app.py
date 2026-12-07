@@ -274,7 +274,7 @@ def call_gemini_with_rotation(api_keys, contents, max_output_tokens=2200):
         client = genai.Client(api_key=api_keys[current_idx])
         try:
             response = client.models.generate_content(
-                model='gemini-3.8-flash',
+                model='gemini-2.5-flash',
                 contents=contents,
                 config=types.GenerateContentConfig(
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
@@ -287,10 +287,10 @@ def call_gemini_with_rotation(api_keys, contents, max_output_tokens=2200):
         except Exception as api_err:
             last_err = api_err
             err_str = str(api_err)
-            if any(code in err_str for code in ["429", "Quota", "quota", "400", "401", "API_KEY_INVALID"]):
+            if any(code in err_str for code in ["429", "Quota", "quota", "401", "API_KEY_INVALID"]):
                 continue
             elif any(code in err_str for code in ["503", "504", "UNAVAILABLE", "Deadline"]):
-                time.sleep(0.8)
+                time.sleep(0.5)
                 continue
             else:
                 return "", err_str
@@ -365,7 +365,7 @@ def ensure_market_guide(api_keys, naver_id, naver_secret, days_interval, force_r
 def pinpoint_naver_live_check(api_keys, naver_id, naver_secret, seller_text, tiny_images):
     """경량 이미지로 제품명만 1초 만에 뽑아 다나와·중고나라 API 5건을 병렬 동시 조회합니다."""
     if not naver_id or not naver_secret:
-        return ""
+        return "", ""
 
     extract_prompt = """
     매물 이미지와 판매글에서 핵심 제품/부품명(최대 3개)만 추출해 JSON으로 답해 줘.
@@ -375,7 +375,10 @@ def pinpoint_naver_live_check(api_keys, naver_id, naver_secret, seller_text, tin
     if seller_text:
         extract_prompt += f"\n[판매글]\n{seller_text[:500]}"
 
-    raw, _ = call_gemini_with_rotation(api_keys, [extract_prompt] + tiny_images, max_output_tokens=250)
+    raw, extract_err = call_gemini_with_rotation(api_keys, [extract_prompt] + tiny_images, max_output_tokens=250)
+    if extract_err:
+        return "", extract_err
+
     web_qs, used_qs = [], []
     try:
         match = re.search(r"\{.*?\}", raw, re.DOTALL)
@@ -387,7 +390,7 @@ def pinpoint_naver_live_check(api_keys, naver_id, naver_secret, seller_text, tin
         pass
 
     if not web_qs and not used_qs:
-        return ""
+        return "", ""
 
     live_lines = []
     with ThreadPoolExecutor(max_workers=5) as executor:
@@ -409,7 +412,7 @@ def pinpoint_naver_live_check(api_keys, naver_id, naver_secret, seller_text, tin
             except Exception:
                 pass
 
-    return "\n".join(live_lines)
+    return "\n".join(live_lines), ""
 
 def optimize_image_pair(uploaded_file, total_count=1):
     """최종 판독용 고화질 압축본과 키워드 추출용 초경량 썸네일을 한 번에 생성합니다."""
@@ -420,14 +423,12 @@ def optimize_image_pair(uploaded_file, total_count=1):
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
 
-    # 1. 최종 정밀 판독용 이미지
     full_img = img.copy()
     full_img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf_full = io.BytesIO()
     full_img.save(buf_full, format="JPEG", quality=quality, optimize=True)
     buf_full.seek(0)
 
-    # 2. 1단계 키워드 추출용 초경량 이미지 (토큰·전송속도 80% 절감)
     tiny_img = img.copy()
     tiny_img.thumbnail((340, 340), Image.Resampling.BILINEAR)
     buf_tiny = io.BytesIO()
@@ -663,9 +664,9 @@ with col2:
                 st.warning("⚠️ 사진을 업로드하거나 텍스트를 입력해 주세요. (둘 중 하나는 필수입니다)")
             else:
                 t_start = time.time()
+                error_detail_outside = ""
                 with st.status("⚡ 고속 실거래 시세 판독 진행 중...", expanded=True) as status_box:
                     try:
-                        # 이미 저장된 기준표가 있으면 0초 즉시 사용 (5분 블로킹 제거)
                         latest_saved = st.session_state.market_guide_history[0] if st.session_state.market_guide_history else None
                         guide_text = latest_saved.get("content", "") if latest_saved else ""
                         guide_date = latest_saved.get("updated_at", "미수집") if latest_saved else "실시간 핀셋 조회 모드"
@@ -681,9 +682,11 @@ with col2:
                                 tiny_imgs.append(t_img)
 
                         st.write("2️⃣ 매물 핵심 모델 추출 및 다나와·중고나라 병렬 동시 조회 중...")
-                        live_naver_data = pinpoint_naver_live_check(
+                        live_naver_data, naver_step_err = pinpoint_naver_live_check(
                             api_keys, naver_id, naver_secret, st.session_state.seller_input, tiny_imgs
                         )
+                        if naver_step_err:
+                            raise Exception(f"1단계 모델 식별 실패: {naver_step_err}")
 
                         st.write("3️⃣ 실측 데이터 기반 정밀 감정 보고서 작성 중...")
                         purpose_text = st.session_state.purpose_input.strip() or "일반적인 실사용 및 가성비 기준"
@@ -801,12 +804,15 @@ with col2:
                         else:
                             st.session_state.is_analyzing = False
                             status_box.update(label="⚠️ 응답 비어 있음", state="error")
-                            st.warning("⚠️ AI 응답이 비어 있습니다. 다시 한 번 판독 시작을 눌러주세요.")
+                            error_detail_outside = "AI 응답이 비어 있습니다. 다시 한 번 판독 시작을 눌러주세요."
                             
                     except Exception as e:
                         st.session_state.is_analyzing = False
                         status_box.update(label="❌ 판독 오류", state="error")
-                        st.error(f"판독 중 오류가 발생했습니다: {str(e)}")
+                        error_detail_outside = str(e)
+
+                if error_detail_outside:
+                    st.error(f"판독 중 오류가 발생했습니다: {error_detail_outside}")
         else:
             if st.session_state.appraisal_history:
                 latest_item = st.session_state.appraisal_history[0]
